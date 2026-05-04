@@ -16,16 +16,15 @@ const char* stateName(ReflowState s) {
     }
 }
 
-ReflowController::ReflowController(int ssrTop, int ssrBot, int ssrBoost, int ssrFan)
-    : _pinTop(ssrTop), _pinBot(ssrBot), _pinBoost(ssrBoost), _pinFan(ssrFan)
+ReflowController::ReflowController(int ssrTop, int ssrBot, int ssrFan)
+    : _pinTop(ssrTop), _pinBot(ssrBot), _pinFan(ssrFan)
     , _pid(&_input, &_output, &_setpoint, PID_KP, PID_KI, PID_KD, DIRECT)
 {}
 
 void ReflowController::begin() {
-    pinMode(_pinTop,   OUTPUT);
-    pinMode(_pinBot,   OUTPUT);
-    pinMode(_pinBoost, OUTPUT);
-    pinMode(_pinFan,   OUTPUT);
+    pinMode(_pinTop, OUTPUT);
+    pinMode(_pinBot, OUTPUT);
+    pinMode(_pinFan, OUTPUT);
     allSSROff();
 
     _pid.SetOutputLimits(0, PID_RELAY_PERIOD_MS);
@@ -165,10 +164,9 @@ void ReflowController::applyRelayOutput(uint32_t nowMs) {
 
 void ReflowController::allSSROff() {
     _ssrTopOn = _ssrBotOn = _ssrFanOn = false;
-    digitalWrite(_pinTop,   LOW);
-    digitalWrite(_pinBot,   LOW);
-    digitalWrite(_pinBoost, LOW);
-    digitalWrite(_pinFan,   LOW);
+    digitalWrite(_pinTop, LOW);
+    digitalWrite(_pinBot, LOW);
+    digitalWrite(_pinFan, LOW);
 }
 
 uint32_t ReflowController::elapsedS() const {

@@ -1,5 +1,6 @@
 #pragma once
 #include <Adafruit_MAX31856.h>
+#include "config.h"
 
 struct ThermocoupleReading {
     float tempC;
@@ -9,22 +10,16 @@ struct ThermocoupleReading {
 
 class ThermocoupleManager {
 public:
-    ThermocoupleManager(int8_t cs1, int8_t cs2,
-                        int8_t mosi, int8_t miso, int8_t sck);
+    ThermocoupleManager(int8_t cs, int8_t mosi, int8_t miso, int8_t sck);
 
     bool begin();
     void update();
 
     ThermocoupleReading tc1() const { return _tc1; }
-    ThermocoupleReading tc2() const { return _tc2; }
-    float avgTempC() const;
-    bool anyFault() const { return _tc1.fault || _tc2.fault; }
+    float tempC() const { return _tc1.fault ? TEMP_FAULT_VALUE : _tc1.tempC; }
+    bool anyFault() const { return _tc1.fault; }
 
 private:
-    Adafruit_MAX31856 _sensor1;
-    Adafruit_MAX31856 _sensor2;
+    Adafruit_MAX31856 _sensor;
     ThermocoupleReading _tc1{};
-    ThermocoupleReading _tc2{};
-
-    ThermocoupleReading readSensor(Adafruit_MAX31856 &sensor);
 };

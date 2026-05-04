@@ -1,216 +1,152 @@
+// ============================================================
+// MAX31856 register-read test — bare bit-bang, no library
+// ============================================================
+// Software SPI, mode 1 (CPOL=0, CPHA=1) — what MAX31856 expects
+// for the standard register access protocol.
+//
+// Reads register 0x01 (CR1, default 0x03 after we write to it,
+// 0x00 on chip power-up). Then writes 0x03 (K-type, 1 sample),
+// reads back, and reports.
+//
+// If the chip is responding, the readback after our write should
+// match what we wrote. If we read back 0xFF or 0x00 always, the
+// MISO path is broken or chip isn't powered/oriented correctly.
+//
+// Watchdog is fed every iteration to make hangs visible (we keep
+// running and printing instead of resetting).
+// ============================================================
+
 #include <Arduino.h>
-#include <ESP8266WiFi.h>
 #include "config.h"
-#include "thermocouple.h"
-#include "display.h"
-#include "reflow.h"
-#include "webui.h"
 
-// ── subsystems ──────────────────────────────────────────────
-ThermocoupleManager tc(PIN_TC1_CS, PIN_TC2_CS,
-                       PIN_SPI_MOSI, PIN_SPI_MISO, PIN_SPI_SCK);
-ReflowController    reflow(PIN_SSR1, PIN_SSR2, PIN_SSR3, PIN_SSR4);
-Display             display;
-WebUI               webui(reflow, tc);
+static const uint32_t HALF_CLK_US = 5;   // 100 kHz nominal — slow for reliability
 
-// ── button state ─────────────────────────────────────────────
-static uint32_t sw1LastMs    = 0;
-static uint32_t sw2LastMs    = 0;
-static bool     sw1Prev      = HIGH;
-static bool     sw2Prev      = HIGH;
-static const uint32_t DEBOUNCE_MS = 50;
+static inline void clkLow()  { digitalWrite(PIN_TC_SCK, LOW);  delayMicroseconds(HALF_CLK_US); }
+static inline void clkHigh() { digitalWrite(PIN_TC_SCK, HIGH); delayMicroseconds(HALF_CLK_US); }
 
-static bool sw1Pressed() {
-    bool cur = digitalRead(PIN_SW1);
-    if (cur == LOW && sw1Prev == HIGH && millis() - sw1LastMs > DEBOUNCE_MS) {
-        sw1LastMs = millis();
-        sw1Prev   = LOW;
-        return true;
+// SPI mode 1: data shifted on rising edge, sampled on falling edge.
+static uint8_t spiTransfer(uint8_t out) {
+    uint8_t in = 0;
+    for (int i = 7; i >= 0; --i) {
+        clkHigh();                           // rising edge: shift
+        digitalWrite(PIN_TC_MOSI, (out >> i) & 1);
+        clkLow();                            // falling edge: sample
+        if (digitalRead(PIN_TC_MISO)) in |= (1 << i);
     }
-    sw1Prev = cur;
-    return false;
+    return in;
 }
 
-static bool sw2Pressed() {
-    bool cur = digitalRead(PIN_SW2);
-    if (cur == LOW && sw2Prev == HIGH && millis() - sw2LastMs > DEBOUNCE_MS) {
-        sw2LastMs = millis();
-        sw2Prev   = LOW;
-        return true;
-    }
-    sw2Prev = cur;
-    return false;
+static uint8_t readReg(uint8_t addr) {
+    digitalWrite(PIN_TC_CS, LOW);
+    delayMicroseconds(2);
+    spiTransfer(addr & 0x7F);   // bit 7 = 0 for read
+    uint8_t v = spiTransfer(0x00);
+    // uint8_t v = 0;
+    delayMicroseconds(2);
+    digitalWrite(PIN_TC_CS, HIGH);
+    delayMicroseconds(2);
+    return v;
 }
 
-// ── buzzer ───────────────────────────────────────────────────
-static void beep(uint16_t durationMs = 100) {
-    digitalWrite(PIN_BUZZER, HIGH);
-    delay(durationMs);
-    digitalWrite(PIN_BUZZER, LOW);
+static void writeReg(uint8_t addr, uint8_t val) {
+    digitalWrite(PIN_TC_CS, LOW);
+    delayMicroseconds(2);
+    spiTransfer(addr | 0x80);   // bit 7 = 1 for write
+    spiTransfer(val);
+    delayMicroseconds(2);
+    digitalWrite(PIN_TC_CS, HIGH);
 }
 
-// ── LED helpers ──────────────────────────────────────────────
-static void setLEDs(bool l1, bool l2, bool l3) {
-    digitalWrite(PIN_LED1, l1 ? HIGH : LOW);
-    // LED2/LED3 share UART RX/TX — only drive after WiFi/serial are settled
-    // If you see garbage on serial, disable these two lines.
-    digitalWrite(PIN_LED2, l2 ? HIGH : LOW);
-    digitalWrite(PIN_LED3, l3 ? HIGH : LOW);
-}
-
-// ── WiFi ─────────────────────────────────────────────────────
-static void wifiConnect() {
-    display.showWifiConnecting();
-    WiFi.hostname(WIFI_HOSTNAME);
-    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-    uint8_t attempts = 0;
-    while (WiFi.status() != WL_CONNECTED && attempts < 30) {
-        delay(500);
-        Serial.print('.');
-        attempts++;
-    }
-    Serial.println();
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("[WiFi] Connected: %s\n", WiFi.localIP().toString().c_str());
-        display.showWifiReady(WiFi.localIP().toString().c_str());
-        delay(2000);
-    } else {
-        Serial.println("[WiFi] Failed — running offline");
-        // continue without WiFi; web UI will just be unavailable
-    }
-}
-
-// ── telemetry broadcast ──────────────────────────────────────
-static uint32_t lastTelemetryMs  = 0;
-static uint32_t lastTcUpdateMs   = 0;
-static uint32_t lastDisplayMs    = 0;
-
-static const uint32_t TELEMETRY_INTERVAL_MS = 500;
-static const uint32_t TC_UPDATE_INTERVAL_MS = 250;
-static const uint32_t DISPLAY_INTERVAL_MS   = 500;
-
-// ────────────────────────────────────────────────────────────
 void setup() {
     Serial.begin(115200);
-    Serial.println("\n[BOOT] DersReflowController");
+    delay(200);
 
-    // Outputs
+    Serial.println();
+    Serial.println("============================================");
+    Serial.println("[BOOT] MAX31856 bit-bang register test");
+    Serial.printf("  reset reason : %s\n", ESP.getResetReason().c_str());
+    Serial.printf("  flash mode   : %u (0=QIO, 2=DIO)\n", ESP.getFlashChipMode());
+    Serial.println("============================================");
+
+    // Pre-set output registers BEFORE pinMode so the pins start
+    // driving their idle state on the first cycle (no glitch).
+    // Critical for CS — even a few µs of LOW asserts the chip and
+    // starts MISO drive, which can fight flash if SDO isn't fully
+    // severed.
+    digitalWrite(PIN_TC_SCK,  LOW);   // CLK idles low (mode 1)
+    digitalWrite(PIN_TC_MOSI, LOW);
+    digitalWrite(PIN_TC_CS,   HIGH);  // CS idles high (deasserted)
+
+    pinMode(PIN_TC_SCK,  OUTPUT);
+    pinMode(PIN_TC_MOSI, OUTPUT);
+    pinMode(PIN_TC_MISO, INPUT);
+    pinMode(PIN_TC_CS,   OUTPUT);
+
     pinMode(PIN_BUZZER, OUTPUT);
-    digitalWrite(PIN_BUZZER, LOW);
+    digitalWrite(PIN_BUZZER, HIGH);
 
-    pinMode(PIN_LED1, OUTPUT);
-    pinMode(PIN_LED2, OUTPUT);
-    pinMode(PIN_LED3, OUTPUT);
-    setLEDs(false, false, false);
+    delay(100);  // let chip settle
 
-    // Inputs
-    pinMode(PIN_SW1, INPUT_PULLUP);
-    pinMode(PIN_SW2, INPUT_PULLUP);
-
-    // Display
-    if (!display.begin()) {
-        Serial.println("[BOOT] OLED failed — continuing without display");
+    Serial.println("Reading registers (initial state):");
+    for (uint8_t addr = 0x00; addr <= 0x0F; ++addr) {
+        Serial.println("reading reg");
+        uint8_t v = readReg(addr);
+        Serial.printf("  reg 0x%02X = 0x%02X\n", addr, v);
+        ESP.wdtFeed();
     }
 
-    // Thermocouples
-    // ⚠️  Will fail until the schematic SPI pin issue is resolved.
-    if (!tc.begin()) {
-        Serial.println("[BOOT] ⚠ Thermocouple init failed (expected: flash-pin SPI issue)");
-    }
+    Serial.println("\nWriting CR1 = 0x03 (K-type, 1 sample avg)...");
+    writeReg(0x01, 0x03);
+    delay(10);
+    uint8_t cr1 = readReg(0x01);
+    Serial.printf("  reg 0x01 readback = 0x%02X (expect 0x03)\n", cr1);
 
-    // Reflow controller
-    reflow.begin();
+    Serial.println("Writing CR0 = 0x80 (CMODE = 1, continuous conversion)...");
+    writeReg(0x00, 0x80);
+    delay(10);
+    uint8_t cr0 = readReg(0x00);
+    Serial.printf("  reg 0x00 readback = 0x%02X (expect 0x80)\n", cr0);
 
-    // WiFi + web UI
-    wifiConnect();
-    webui.begin();
-
-    beep(50);
-    delay(50);
-    beep(50);
-
-    Serial.println("[BOOT] Ready");
+    delay(200);  // let the first conversion run (~14 Hz cadence → ~70 ms)
+    Serial.println();
 }
 
-// ────────────────────────────────────────────────────────────
 void loop() {
-    uint32_t now = millis();
+    static uint32_t tick = 0;
+    tick++;
 
-    // Periodically read thermocouples
-    if (now - lastTcUpdateMs >= TC_UPDATE_INTERVAL_MS) {
-        lastTcUpdateMs = now;
-        tc.update();
-        reflow.update(tc.avgTempC(), now);
-    }
+    uint8_t cr0    = readReg(0x00);
+    uint8_t cr1    = readReg(0x01);
+    uint8_t cjth   = readReg(0x0A);   // CJ temp high byte (signed °C)
+    uint8_t cjtl   = readReg(0x0B);   // CJ temp low byte (fractional)
+    uint8_t fault  = readReg(0x0F);
 
-    // Handle buttons
-    if (sw1Pressed()) {
-        ReflowState s = reflow.state();
-        if (s == ReflowState::IDLE || s == ReflowState::DONE || s == ReflowState::ERROR) {
-            ReflowProfile p;
-            p.preheatEndTemp    = PROFILE_PREHEAT_END_TEMP;
-            p.soakTemp          = PROFILE_SOAK_TEMP;
-            p.soakDurationMs    = PROFILE_SOAK_DURATION_MS;
-            p.peakTemp          = PROFILE_RAMP_TO_PEAK_TEMP;
-            p.peakDurationMs    = PROFILE_PEAK_DURATION_MS;
-            p.coolSafeTemp      = PROFILE_COOL_SAFE_TEMP;
-            p.preheatRateC_s    = PROFILE_PREHEAT_RATE_C_S;
-            p.rampRateC_s       = PROFILE_RAMP_RATE_C_S;
-            reflow.start(p);
-            beep(100);
-        }
-    }
+    uint8_t tcth = readReg(0x0C);
+uint8_t tctm = readReg(0x0D);
+uint8_t tctl = readReg(0x0E);
 
-    if (sw2Pressed()) {
-        if (reflow.state() != ReflowState::IDLE) {
-            reflow.abort();
-            beep(200);
-        }
-    }
+// Combine into 24-bit signed
+int32_t tcRaw = ((int32_t)tcth << 16) |
+                ((int32_t)tctm << 8)  |
+                (int32_t)tctl;
 
-    // Update LEDs based on state
-    {
-        ReflowState s = reflow.state();
-        bool running  = (s != ReflowState::IDLE && s != ReflowState::DONE);
-        bool error    = (s == ReflowState::ERROR);
-        // LED1 = running, LED2 = SSR top on, LED3 = error/fault
-        setLEDs(running && reflow.ssrTop(), running, error || tc.anyFault());
-    }
+// Sign extend 19-bit value
+if (tcRaw & 0x800000) {  // if negative
+    tcRaw |= 0xFF000000;
+}
 
-    // Update OLED
-    if (now - lastDisplayMs >= DISPLAY_INTERVAL_MS) {
-        lastDisplayMs = now;
-        float t1 = tc.tc1().tempC;
-        float t2 = tc.tc2().tempC;
-        ReflowState s = reflow.state();
+// Shift to align 19-bit value (lower 5 bits are fractional junk)
+tcRaw >>= 5;
 
-        switch (s) {
-            case ReflowState::IDLE:
-                display.showIdle(t1, t2);
-                break;
-            case ReflowState::DONE:
-                display.showDone();
-                break;
-            case ReflowState::ERROR:
-                display.showError(tc.anyFault() ? "TC FAULT" : "OVER TEMP");
-                break;
-            default:
-                display.showRunning(stateName(s),
-                                    reflow.setpoint(),
-                                    t1, t2,
-                                    reflow.elapsedS());
-                break;
-        }
-    }
+// Each LSB = 0.0078125 °C (1/128)
+float tc = tcRaw * 0.0078125f;
 
-    // Broadcast telemetry to web clients
-    if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
-        lastTelemetryMs = now;
-        webui.pushUpdate();
-    }
+    int16_t cjRaw = ((int8_t)cjth << 6) | (cjtl >> 2);  // 14-bit signed, 0.015625 °C/LSB
+    float   cj    = cjRaw * 0.015625f;
 
-    // Let the ESP8266 WiFi stack breathe
-    yield();
+Serial.printf("[tick %u] CR0=0x%02X CR1=0x%02X CJ=%.2f°C TC=%.2f°C fault=0x%02X\n",
+              tick, cr0, cr1, cj, tc, fault);
+
+    delay(1000);
+    ESP.wdtFeed();
 }

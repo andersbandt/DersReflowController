@@ -41,7 +41,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
   <div class="card">
     <h2>Temperature</h2>
     <div class="big" id="temp1">--.-</div>
-    <div class="sp">T1 &nbsp;&nbsp; T2: <span id="temp2">--.-</span> °C</div>
+    <div class="sp">°C</div>
     <div class="stage" id="stage">IDLE</div>
     <div class="sp">Setpoint: <span id="setpoint">--</span> °C &nbsp; Elapsed: <span id="elapsed">0:00</span></div>
     <div class="ssrs">
@@ -68,7 +68,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
 const canvas = document.getElementById('chart');
 const ctx    = canvas.getContext('2d');
 const MAX_PTS = 300;
-let t1Hist = [], t2Hist = [], spHist = [], running = false;
+let t1Hist = [], spHist = [], running = false;
 
 function sendCmd(cmd) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({cmd}));
@@ -87,7 +87,7 @@ function drawChart() {
   const N = t1Hist.length;
   if (N < 2) return;
 
-  const allTemps = [...t1Hist, ...t2Hist, ...spHist].filter(v => v > -200);
+  const allTemps = [...t1Hist, ...spHist].filter(v => v > -200);
   const minT = Math.max(0, Math.min(...allTemps) - 10);
   const maxT = Math.min(300, Math.max(...allTemps) + 20);
   const pad = {t:10, b:20, l:35, r:10};
@@ -120,7 +120,6 @@ function drawChart() {
   }
 
   plotLine(spHist, '#f903');  // setpoint dim orange
-  plotLine(t2Hist, '#08f');   // T2 blue
   plotLine(t1Hist, '#f90');   // T1 orange
 }
 
@@ -130,25 +129,22 @@ ws.onclose = () => console.log('ws closed');
 ws.onmessage = e => {
   const d = JSON.parse(e.data);
   document.getElementById('temp1').textContent   = fmt(d.t1) + ' °C';
-  document.getElementById('temp2').textContent   = fmt(d.t2);
   document.getElementById('stage').textContent   = d.state;
   document.getElementById('setpoint').textContent= fmt(d.sp);
   document.getElementById('elapsed').textContent = fmtTime(d.elapsed);
 
-  const fault = d.t1_fault || d.t2_fault;
-  document.getElementById('temp1').className = 'big ' + (fault ? 'fault' : '');
+  document.getElementById('temp1').className = 'big ' + (d.t1_fault ? 'fault' : '');
 
-  ['ssr1','ssr2','ssr4'].forEach((id,i) => {
-    const on = d[id];
-    document.getElementById(id).className = 'ssr' + (on ? ' on' : '');
+  ['ssr1','ssr2','ssr4'].forEach(id => {
+    document.getElementById(id).className = 'ssr' + (d[id] ? ' on' : '');
   });
 
   running = d.state !== 'IDLE' && d.state !== 'DONE' && d.state !== 'ERROR';
   document.getElementById('btnStart').disabled = running;
   document.getElementById('btnStop').disabled  = !running;
 
-  if (t1Hist.length >= MAX_PTS) { t1Hist.shift(); t2Hist.shift(); spHist.shift(); }
-  t1Hist.push(d.t1); t2Hist.push(d.t2); spHist.push(d.sp);
+  if (t1Hist.length >= MAX_PTS) { t1Hist.shift(); spHist.shift(); }
+  t1Hist.push(d.t1); spHist.push(d.sp);
   drawChart();
 };
 
@@ -187,13 +183,10 @@ void WebUI::pushUpdate() {
 
 String WebUI::buildTelemetryJson() {
     auto tc1 = _tc.tc1();
-    auto tc2 = _tc.tc2();
 
     JsonDocument doc;
     doc["t1"]       = isnan(tc1.tempC) ? -999.0f : tc1.tempC;
-    doc["t2"]       = isnan(tc2.tempC) ? -999.0f : tc2.tempC;
     doc["t1_fault"] = tc1.fault;
-    doc["t2_fault"] = tc2.fault;
     doc["state"]    = stateName(_ctrl.state());
     doc["sp"]       = _ctrl.setpoint();
     doc["pid_out"]  = _ctrl.pidOutput();

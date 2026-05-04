@@ -1,61 +1,60 @@
 #pragma once
 #include <Arduino.h>
+#include "secrets.h"   // WIFI_SSID / WIFI_PASSWORD (gitignored)
 
 // ============================================================
-// PIN DEFINITIONS — from schematic DersReflowController v1
+// PIN DEFINITIONS — DersReflowController, post-rework "B-DIO"
 // ============================================================
+// Hardware reworked from v1 schematic to free GPIOs from the
+// flash bus. Flash is configured for DIO mode (see platformio.ini)
+// so GPIO9 and GPIO10 are usable as general GPIO. GPIO6/7/8/11
+// remain dedicated to flash and MUST NOT be used.
 //
-// ⚠️  SCHEMATIC BUG: SPI signals and BUZZER are routed to
-//     GPIO6–11 (CLK/SCLK, SDO/MISO, SD1/MOSI, CMD/CS,
-//     SD2, SD3 on the NodeMCU left header).  These pins are
-//     hardwired to the ESP8266's internal QSPI flash and
-//     CANNOT be used as GPIO — touching them crashes the MCU.
-//
-//     Schematic revision needed:
-//       SPI_CLK  → e.g. some free GPIO after re-routing SSRs
-//       SPI_MOSI → …
-//       SPI_MISO → …
-//       SPI_CS_T1/T2 → …
-//       BUZZER  → …
-//
-//     Until the board is revised the defines below match the
-//     schematic pin numbers so they are easy to update.
+// Drops vs schematic v1:
+//   - SSR3 (boost heater) removed → GPIO2 freed
+//   - TC2 (second MAX31856) removed → GPIO9 freed
+//   - LED2 + driver removed → GPIO3 freed
+//   - SW1 (start button) removed → GPIO12 freed
 // ============================================================
 
-// SPI — MAX31856 thermocouple ICs (software SPI)
-// ❌  GPIO6-11 are flash memory pins — schematic needs revision
-#define PIN_SPI_SCK     6   // CLK(SCLK) — flash pin
-#define PIN_SPI_MOSI    8   // SD1(MOSI) — flash pin
-#define PIN_SPI_MISO    7   // SDO(MISO) — flash pin
-#define PIN_TC1_CS      11  // CMD(CS)   — flash pin
-#define PIN_TC2_CS      9   // SD2       — flash pin
+// Software SPI to MAX31856s (keep-TC2 plan)
+// Names use PIN_TC_* prefix to avoid colliding with the ESP8266
+// Arduino core's PIN_SPI_* macros (those name the HSPI pins, 14/13/12).
+#define PIN_TC_SCK      15   // bodge: SPI_CLK net rerouted onto LED1 pin (GPIO15)
+#define PIN_TC_MOSI     12   // bodge: SPI_MOSI net rerouted onto SW1 pin  (GPIO12)
+#define PIN_TC_MISO     2    // bodge: SPI_MISO net rerouted onto SSR3 pin (GPIO2)
+#define PIN_TC_CS       5    // TEMP: GPIO5 (D1) for bringup testing. Was GPIO9 but
+                             // that pin appears unstable on this module even in DIO
+                             // mode. Requires a flying jumper from MAX31856 CS pad
+                             // → D1 pin on dev board. Sacrifices I2C SCL while testing.
+// TC1 dropped — its CS would have been on GPIO3 (LED2/UART RX). Leaving GPIO3
+// untouched preserves serial RX. The SPI_CS_T1 net is unbodged and dead-ends
+// at the unpopulated TC1 footprint.
 
-// Buzzer — ❌ GPIO10 is a flash pin
-#define PIN_BUZZER      10  // SD3 — flash pin
+// Buzzer — works in DIO mode
+#define PIN_BUZZER      10
 
 // I2C — SSD1306 OLED
-#define PIN_I2C_SDA     4   // D2 / GPIO4  ✓
-#define PIN_I2C_SCL     5   // D1 / GPIO5  ✓
+#define PIN_I2C_SDA     4
+#define PIN_I2C_SCL     5
 
 // SSR outputs (active HIGH → 2N3904 → relay coil)
-// ⚠️  GPIO0 and GPIO2 are boot-strapped HIGH; the 2N3904
-//     pull-up on the relay coil keeps them high at boot,
-//     so SSR should be OFF (relay open) at reset.
-#define PIN_SSR1        16  // D0 / GPIO16 — top heater    ✓
-#define PIN_SSR2        0   // D3 / GPIO0  — bottom heater ⚠ boot pin
-#define PIN_SSR3        2   // D4 / GPIO2  — boost heater  ⚠ boot pin
-#define PIN_SSR4        14  // D5 / GPIO14 — fan           ✓
+#define PIN_SSR1        16   // top heater
+#define PIN_SSR2        0    // bottom heater (boot strap, must boot HIGH)
+#define PIN_SSR4        14   // fan
 
-// Buttons (active LOW, internal pull-up enabled)
-#define PIN_SW1         12  // D6 / GPIO12 ✓
-#define PIN_SW2         13  // D7 / GPIO13 ✓
+// Buttons (active LOW, internal pull-up)
+#define PIN_SW2         13   // abort (start button removed; start via web UI)
 
-// LEDs (active HIGH → 2N3904)
-// ⚠️  GPIO15 must be LOW at boot (has external pull-down in schematic)
-// ⚠️  GPIO1/GPIO3 are UART TX/RX — LED2/3 will glitch during serial use
-#define PIN_LED1        15  // D8 / GPIO15 ⚠ boot constraint
-#define PIN_LED2        3   // RX / GPIO3  ⚠ UART RX
-#define PIN_LED3        1   // TX / GPIO1  ⚠ UART TX
+// (LED1 removed in rework — its GPIO15 trace now carries SPI_CLK)
+
+// ============================================================
+// Bring-up gates — set to 1 BEFORE the PCB rework is done so
+// we don't crash on un-reworked hardware. Flip to 0 only after
+// you've cut/spliced per the bodge guide.
+// ============================================================
+#define BRINGUP_SKIP_TC      1
+#define BRINGUP_SKIP_BUZZER  1
 
 // OLED I2C address (SA0 tied to GND → 0x3C)
 #define OLED_ADDR       0x3C
@@ -63,27 +62,25 @@
 #define OLED_HEIGHT     64
 
 // ============================================================
-// WiFi — edit before flashing
+// WiFi — SSID/password live in secrets.h (gitignored)
 // ============================================================
-#define WIFI_SSID      "your-ssid"
-#define WIFI_PASSWORD  "your-password"
 #define WIFI_HOSTNAME  "reflow"
 
 // ============================================================
 // Reflow profile — SAC305 lead-free default
 // ============================================================
-#define PROFILE_PREHEAT_END_TEMP    150.0f  // °C
-#define PROFILE_SOAK_TEMP           150.0f  // °C
-#define PROFILE_SOAK_DURATION_MS    90000UL // 90 s
-#define PROFILE_RAMP_TO_PEAK_TEMP   250.0f  // °C
-#define PROFILE_PEAK_DURATION_MS    10000UL // 10 s
-#define PROFILE_COOL_SAFE_TEMP      50.0f   // °C — fan off point
-#define PROFILE_PREHEAT_RATE_C_S    1.5f    // °C/s — preheat ramp
-#define PROFILE_RAMP_RATE_C_S       2.5f    // °C/s — ramp to peak
+#define PROFILE_PREHEAT_END_TEMP    150.0f
+#define PROFILE_SOAK_TEMP           150.0f
+#define PROFILE_SOAK_DURATION_MS    90000UL
+#define PROFILE_RAMP_TO_PEAK_TEMP   250.0f
+#define PROFILE_PEAK_DURATION_MS    10000UL
+#define PROFILE_COOL_SAFE_TEMP      50.0f
+#define PROFILE_PREHEAT_RATE_C_S    1.5f
+#define PROFILE_RAMP_RATE_C_S       2.5f
 
 // Safety
-#define TEMP_MAX_SAFE               300.0f  // °C — emergency shutoff
-#define TEMP_FAULT_VALUE           -273.0f  // sentinel: thermocouple fault
+#define TEMP_MAX_SAFE               300.0f
+#define TEMP_FAULT_VALUE           -273.0f
 
 // ============================================================
 // PID
@@ -91,5 +88,5 @@
 #define PID_KP              4.0
 #define PID_KI              0.05
 #define PID_KD              3.0
-#define PID_RELAY_PERIOD_MS 2000   // relay switching window (ms)
-#define PID_SAMPLE_MS       1000   // PID compute interval (ms)
+#define PID_RELAY_PERIOD_MS 2000
+#define PID_SAMPLE_MS       1000

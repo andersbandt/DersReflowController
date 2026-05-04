@@ -28,7 +28,7 @@ struct ReflowProfile {
 
 class ReflowController {
 public:
-    explicit ReflowController(int ssrTop, int ssrBot, int ssrBoost, int ssrFan);
+    explicit ReflowController(int ssrTop, int ssrBot, int ssrFan);
     void begin();
     void start(const ReflowProfile& profile);
     void abort();
@@ -45,7 +45,7 @@ public:
     bool        ssrFan()    const { return _ssrFanOn; }
 
 private:
-    int _pinTop, _pinBot, _pinBoost, _pinFan;
+    int _pinTop, _pinBot, _pinFan;
 
     ReflowState _state = ReflowState::IDLE;
     ReflowProfile _profile{};
