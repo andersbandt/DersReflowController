@@ -23,16 +23,19 @@
 #define PIN_TC_SCK      15   // bodge: SPI_CLK net rerouted onto LED1 pin (GPIO15)
 #define PIN_TC_MOSI     12   // bodge: SPI_MOSI net rerouted onto SW1 pin  (GPIO12)
 #define PIN_TC_MISO     2    // bodge: SPI_MISO net rerouted onto SSR3 pin (GPIO2)
-#define PIN_TC_CS       5    // TEMP: GPIO5 (D1) for bringup testing. Was GPIO9 but
-                             // that pin appears unstable on this module even in DIO
-                             // mode. Requires a flying jumper from MAX31856 CS pad
-                             // → D1 pin on dev board. Sacrifices I2C SCL while testing.
+#define PIN_TC_CS       14   // GPIO14 (D5) — was SSR4/fan pin; fan dropped to free
+                             // I2C SCL (GPIO5). Requires a flying jumper from
+                             // MAX31856 CS pad → D5 pin on dev board.
 // TC1 dropped — its CS would have been on GPIO3 (LED2/UART RX). Leaving GPIO3
 // untouched preserves serial RX. The SPI_CS_T1 net is unbodged and dead-ends
 // at the unpopulated TC1 footprint.
 
-// Buzzer — works in DIO mode
-#define PIN_BUZZER      10
+// Buzzer — TEMP: moved off GPIO10 onto GPIO3 (LED2 pad) to test whether the
+// piezo/driver works at all. GPIO3 is UART RX; sacrificing it requires
+// Serial.begin(..., SERIAL_TX_ONLY) so the UART peripheral releases the pin.
+// Run a flying jumper from the LED2 driver input (or buzzer input directly)
+// to GPIO3 / D9 on the devkit. Restore to GPIO10 once buzzer is verified.
+#define PIN_BUZZER      3
 
 // I2C — SSD1306 OLED
 #define PIN_I2C_SDA     4
@@ -41,7 +44,7 @@
 // SSR outputs (active HIGH → 2N3904 → relay coil)
 #define PIN_SSR1        16   // top heater
 #define PIN_SSR2        0    // bottom heater (boot strap, must boot HIGH)
-#define PIN_SSR4        14   // fan
+// SSR4 (fan) dropped — GPIO14 reassigned to PIN_TC_CS
 
 // Buttons (active LOW, internal pull-up)
 #define PIN_SW2         13   // abort (start button removed; start via web UI)

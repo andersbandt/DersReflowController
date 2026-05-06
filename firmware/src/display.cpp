@@ -8,10 +8,12 @@ Display::Display()
 
 bool Display::begin() {
     Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+    Wire.setClock(400000);   // 400 kHz so full-screen redraws don't dominate the loop
     if (!_oled.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
         Serial.println("[OLED] begin failed");
         return false;
     }
+    _oled.setRotation(2);    // panel mounted upside-down on this build
     _oled.clearDisplay();
     _oled.setTextColor(SSD1306_WHITE);
     _oled.display();
@@ -106,5 +108,44 @@ void Display::showWifiReady(const char* ip) {
     _oled.println("  http://");
     _oled.setCursor(0, 30);
     _oled.println(ip);
+    _oled.display();
+}
+
+void Display::showRampStatus(const char* phaseStr,
+                              float    tempC,
+                              float    rateC_s,
+                              float    peakC,
+                              uint16_t sampleCount,
+                              uint32_t elapsedSec,
+                              const char* footerHint) {
+    char buf[24];
+
+    _oled.clearDisplay();
+    _oled.setTextColor(SSD1306_WHITE);
+
+    _oled.setTextSize(1);
+    _oled.setCursor(0, 0);
+    snprintf(buf, sizeof(buf), "Ramp test  %s", phaseStr);
+    _oled.print(buf);
+    _oled.drawLine(0, 9, OLED_WIDTH - 1, 9, SSD1306_WHITE);
+
+    _oled.setTextSize(2);
+    _oled.setCursor(0, 14);
+    snprintf(buf, sizeof(buf), "%.1f", tempC);
+    _oled.print(buf);
+    _oled.setTextSize(1);
+    _oled.print((char)247); _oled.print("C");
+
+    _oled.setCursor(0, 36);
+    snprintf(buf, sizeof(buf), "t=%lus  %.2fC/s",
+             (unsigned long)elapsedSec, rateC_s);
+    _oled.print(buf);
+
+    _oled.setCursor(0, 46);
+    snprintf(buf, sizeof(buf), "peak=%.1f n=%u", peakC, sampleCount);
+    _oled.print(buf);
+
+    _oled.setCursor(0, OLED_HEIGHT - 8);
+    _oled.print(footerHint);
     _oled.display();
 }
