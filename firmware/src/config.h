@@ -93,3 +93,22 @@
 #define PID_KD              3.0
 #define PID_RELAY_PERIOD_MS 2000
 #define PID_SAMPLE_MS       1000
+
+// Cap on PID output, in percent of PID_RELAY_PERIOD_MS. Only used when
+// CONTROL_FIXED_DUTY_MODE = 0 (closed-loop PID). Bounds continuous current
+// draw even if the integrator winds up.
+#define PID_MAX_DUTY_PERCENT 50
+
+// Control mode:
+//   1 = FIXED DUTY  — open-loop bake; heaters run at FIXED_DUTY_PERCENT in
+//                     every active state. PID is dormant. Use this to
+//                     characterize the oven's open-loop response, baseline
+//                     the equilibrium temp at a given duty, and verify the
+//                     hardware before trusting the closed loop.
+//   0 = PID         — closed-loop on temperature, output capped by
+//                     PID_MAX_DUTY_PERCENT.
+// Fixed duty is the right starting point post-hardware-failure: it bounds
+// current draw, gives a clean dataset of open-loop response, and reveals
+// the steady-state temp the oven can hit without any control complexity.
+#define CONTROL_FIXED_DUTY_MODE  1
+#define FIXED_DUTY_PERCENT       50

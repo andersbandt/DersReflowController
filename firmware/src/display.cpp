@@ -111,6 +111,47 @@ void Display::showWifiReady(const char* ip) {
     _oled.display();
 }
 
+void Display::showReflowStatus(const char* stateStr,
+                                float    tempC,
+                                float    setpointC,
+                                uint8_t  dutyPct,
+                                uint32_t elapsedSec,
+                                const char* footerHint) {
+    char buf[24];
+
+    _oled.clearDisplay();
+    _oled.setTextColor(SSD1306_WHITE);
+
+    _oled.setTextSize(1);
+    _oled.setCursor(0, 0);
+    snprintf(buf, sizeof(buf), "Reflow  %s", stateStr);
+    _oled.print(buf);
+    _oled.drawLine(0, 9, OLED_WIDTH - 1, 9, SSD1306_WHITE);
+
+    _oled.setTextSize(2);
+    _oled.setCursor(0, 14);
+    snprintf(buf, sizeof(buf), "%.1f", tempC);
+    _oled.print(buf);
+    _oled.setTextSize(1);
+    _oled.print((char)247); _oled.print("C");
+
+    _oled.setTextSize(1);
+    _oled.setCursor(0, 36);
+    snprintf(buf, sizeof(buf), "SP=%.1f duty=%u%%", setpointC, dutyPct);
+    _oled.print(buf);
+
+    _oled.setCursor(0, 46);
+    uint32_t m = elapsedSec / 60;
+    uint32_t s = elapsedSec % 60;
+    snprintf(buf, sizeof(buf), "stage %02lu:%02lu",
+             (unsigned long)m, (unsigned long)s);
+    _oled.print(buf);
+
+    _oled.setCursor(0, OLED_HEIGHT - 8);
+    _oled.print(footerHint);
+    _oled.display();
+}
+
 void Display::showRampStatus(const char* phaseStr,
                               float    tempC,
                               float    rateC_s,

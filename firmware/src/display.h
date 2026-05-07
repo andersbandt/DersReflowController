@@ -26,6 +26,15 @@ public:
                         uint32_t elapsedSec,
                         const char* footerHint);
 
+    // Reflow control screen — state, current temp, sub-setpoint, slow-PWM duty,
+    // and stage-elapsed. footerHint is a short prompt ("SW2 to start", etc.).
+    void showReflowStatus(const char* stateStr,
+                          float    tempC,
+                          float    setpointC,
+                          uint8_t  dutyPct,
+                          uint32_t elapsedSec,
+                          const char* footerHint);
+
 private:
     Adafruit_SSD1306 _oled;
     void header(const char* label);
