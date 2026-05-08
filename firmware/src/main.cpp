@@ -10,20 +10,28 @@
 // ============================================================
 
 #include <Arduino.h>
+#include <ESP8266WiFi.h>
 #include "config.h"
 #include "thermocouple.h"
 #include "display.h"
 #include "buttons.h"
 #include "reflow.h"
+#include "webui.h"
 
 static Display             g_display;
 static ThermocoupleManager g_tc(PIN_TC_CS, PIN_TC_MOSI, PIN_TC_MISO, PIN_TC_SCK);
 static ReflowController    g_reflow(PIN_SSR1, PIN_SSR2, /*ssrFan*/ -1);
+static WebUI               g_web(g_reflow, g_tc);
 static bool                g_oledOk = false;
+static bool                g_webOk  = false;
+static char                g_ipStr[20] = "";
 
-static const uint32_t TC_PERIOD_MS      = 1000;
-static const uint32_t DISPLAY_PERIOD_MS = 250;
-static const uint32_t LOG_PERIOD_MS     = 1000;
+static const uint32_t TC_PERIOD_MS        = 1000;
+static const uint32_t DISPLAY_PERIOD_MS   = 250;
+static const uint32_t LOG_PERIOD_MS       = 1000;
+static const uint32_t WEB_PUSH_PERIOD_MS  = 500;   // 2 Hz telemetry
+static const uint32_t WEB_CLEAN_PERIOD_MS = 1000;
+static const uint32_t WIFI_CONNECT_TIMEOUT_MS = 10000;
 
 static ReflowProfile makeProfile() {
     ReflowProfile p;
@@ -40,7 +48,10 @@ static ReflowProfile makeProfile() {
 
 static const char* footerFor(ReflowState s) {
     switch (s) {
-        case ReflowState::IDLE:    return "SW2: start";
+        case ReflowState::IDLE:
+            // While idle, surface the IP if WiFi is up so the user knows the
+            // web UI is reachable. Falls back to the SW2 prompt otherwise.
+            return (g_ipStr[0] != '\0') ? g_ipStr : "SW2: start";
         case ReflowState::PREHEAT:
         case ReflowState::SOAK:
         case ReflowState::RAMP_TO_PEAK:
@@ -82,19 +93,49 @@ void setup() {
     g_reflow.begin();
 
     if (g_oledOk) {
-        g_display.showReflowStatus("IDLE", 0.0f, 0.0f, 0, 0, "SW2 to start");
+        g_display.showReflowStatus("IDLE", 0.0f, 0.0f, 0, 0, "wifi...");
     } else {
         Serial.println("# OLED begin failed (continuing without display)");
     }
 
+    // --- WiFi: non-blocking connect with a soft timeout. Reflow control
+    // works WiFi-less; the UI just won't be reachable. We do NOT loop
+    // forever here — if AP is down the bench tool still boots.
+    WiFi.persistent(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.hostname(WIFI_HOSTNAME);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    Serial.printf("# wifi: connecting to \"%s\"", WIFI_SSID);
+    uint32_t wifiStart = millis();
+    while (WiFi.status() != WL_CONNECTED &&
+           millis() - wifiStart < WIFI_CONNECT_TIMEOUT_MS) {
+        delay(200);
+        Serial.print(".");
+        ESP.wdtFeed();
+    }
+    Serial.println();
+    if (WiFi.status() == WL_CONNECTED) {
+        IPAddress ip = WiFi.localIP();
+        snprintf(g_ipStr, sizeof(g_ipStr), "%u.%u.%u.%u", ip[0], ip[1], ip[2], ip[3]);
+        Serial.printf("# wifi: connected, ip=%s rssi=%d\n", g_ipStr, WiFi.RSSI());
+        g_web.begin();
+        g_webOk = true;
+    } else {
+        Serial.println("# wifi: TIMEOUT — continuing headless. SW2 still works.");
+    }
+
+    Serial.printf("# heap=%u frag=%u%%\n",
+                  ESP.getFreeHeap(), ESP.getHeapFragmentation());
     Serial.println("t_s,temp_c,state,sp,duty_pct,fault");
 }
 
 void loop() {
-    static uint32_t lastTcMs   = 0;
-    static uint32_t lastDispMs = 0;
-    static uint32_t lastLogMs  = 0;
-    static float    lastTempC  = 25.0f;          // ambient guess for first display tick
+    static uint32_t lastTcMs    = 0;
+    static uint32_t lastDispMs  = 0;
+    static uint32_t lastLogMs   = 0;
+    static uint32_t lastWebMs   = 0;
+    static uint32_t lastCleanMs = 0;
+    static float    lastTempC   = 25.0f;         // ambient guess for first display tick
 
     uint32_t now = millis();
 
@@ -133,6 +174,18 @@ void loop() {
                                     g_reflow.dutyPercent(),
                                     g_reflow.elapsedS(),
                                     footerFor(st));
+    }
+
+    // --- Web telemetry push (2 Hz) + periodic WS client cleanup ---
+    if (g_webOk) {
+        if (now - lastWebMs >= WEB_PUSH_PERIOD_MS) {
+            lastWebMs = now;
+            g_web.pushUpdate();
+        }
+        if (now - lastCleanMs >= WEB_CLEAN_PERIOD_MS) {
+            lastCleanMs = now;
+            g_web.cleanup();
+        }
     }
 
     // --- CSV log (only while a run is active) ---

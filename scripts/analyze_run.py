@@ -1,17 +1,35 @@
 #!/usr/bin/env python3
-"""Quick analysis of a ramp_test CSV log.
+"""Quick analysis of a ramp_test or reflow CSV log.
 
-Loads the per-second sample stream produced by firmware/src/ramp_test.cpp and
-reports peak temp, peak rate, time-to-thresholds, and any stall / asymptote
-behavior. Useful for sanity-checking an oven characterization run and for
-diagnosing partial or full heater failure mid-run.
+Loads the per-second sample stream produced by firmware/src/ramp_test.cpp or
+the reflow logger (serial UART or browser-side "Save CSV" download), reports
+peak temp, peak rate, time-to-thresholds, and any stall / asymptote behavior.
+Optionally renders a matplotlib plot with temperature + setpoint trace, a
+duty-cycle subplot, and state-region shading.
 
 Usage:
-    python3 scripts/analyze_run.py data/01_first_run.csv
+    python3 scripts/analyze_run.py data/run.csv                       # text + plot
+    python3 scripts/analyze_run.py data/run.csv --save run.png        # also save PNG
+    python3 scripts/analyze_run.py data/run.csv --save run.png --no-show
+                                                                       # headless render
+    python3 scripts/analyze_run.py data/run.csv --ascii               # text + ASCII chart
 """
+import argparse
 import csv
 import sys
 from pathlib import Path
+from typing import NamedTuple, Optional
+
+
+class Sample(NamedTuple):
+    """One row of the CSV. Indexed access (s[0], s[1]) preserves the prior
+    tuple shape used by windowed_rate / ascii_graph; keyword fields (s.sp,
+    s.duty) are used by the new plotter."""
+    t: float
+    temp: float
+    state: str
+    duty: Optional[int]
+    sp: Optional[float]
 
 
 def load_csv(path):
@@ -25,14 +43,26 @@ def load_csv(path):
         reader = csv.DictReader(clean)
         for row in reader:
             try:
-                samples.append((
-                    float(row["t_s"]),
-                    float(row["temp_c"]),
-                    row.get("phase") or row.get("state", ""),
-                    row.get("ssr") or row.get("duty_pct", ""),
-                ))
+                t    = float(row["t_s"])
+                temp = float(row["temp_c"])
             except (KeyError, ValueError):
                 continue
+            state = (row.get("phase") or row.get("state") or "").strip()
+
+            duty_raw = (row.get("duty_pct") or row.get("ssr") or "").strip()
+            if duty_raw.upper() == "ON":
+                duty = 100
+            elif duty_raw.upper() == "OFF":
+                duty = 0
+            else:
+                try:    duty = int(float(duty_raw))
+                except ValueError: duty = None
+
+            sp_raw = (row.get("sp") or "").strip()
+            try:    sp = float(sp_raw) if sp_raw else None
+            except ValueError: sp = None
+
+            samples.append(Sample(t, temp, state, duty, sp))
     return samples
 
 
@@ -99,11 +129,139 @@ def ascii_graph(samples, width=70, height=18):
     return "\n".join(rows)
 
 
+# Reflow + ramp-test state names → translucent fill colors. Anything not in
+# this map gets no shading (e.g. IDLE/DONE/ERROR rows shouldn't appear in the
+# CSV anyway, but be defensive).
+_STATE_COLORS = {
+    "PREHEAT":      "#3a5fcd",  # blue
+    "SOAK":         "#cdcd00",  # yellow
+    "RAMP_TO_PEAK": "#cd853f",  # tan/orange
+    "PEAK":         "#cd0000",  # red
+    "COOL":         "#808080",  # gray
+    "HEAT":         "#cd853f",  # ramp_test heat phase
+    "ABRT":         "#cd0000",
+}
+
+
+def _state_runs(samples):
+    """Yield (state, t_start, t_end) spans where the state is constant."""
+    if not samples:
+        return
+    cur_state = samples[0].state
+    cur_start = samples[0].t
+    for s in samples[1:]:
+        if s.state != cur_state:
+            yield cur_state, cur_start, s.t
+            cur_state = s.state
+            cur_start = s.t
+    yield cur_state, cur_start, samples[-1].t
+
+
+def plot_run(samples, csv_path, save_path=None, show=True):
+    """Render temp + setpoint + duty with state-shaded background regions.
+    Returns True if a plot was produced, False if matplotlib was unavailable
+    (so the caller can fall back to ASCII)."""
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.patches as mpatches
+    except ImportError:
+        print("# matplotlib not installed — falling back to ASCII.",
+              file=sys.stderr)
+        print("# install with:  pip install matplotlib", file=sys.stderr)
+        return False
+
+    if not samples:
+        print("# no samples to plot", file=sys.stderr)
+        return False
+
+    times  = [s.t    for s in samples]
+    temps  = [s.temp for s in samples]
+    has_sp   = any(s.sp   is not None for s in samples)
+    has_duty = any(s.duty is not None for s in samples)
+
+    if has_duty:
+        fig, (ax_t, ax_d) = plt.subplots(
+            2, 1, sharex=True, figsize=(11, 6.5),
+            gridspec_kw={"height_ratios": [3, 1]})
+        axes = (ax_t, ax_d)
+    else:
+        fig, ax_t = plt.subplots(1, 1, figsize=(11, 5))
+        ax_d = None
+        axes = (ax_t,)
+
+    # State-region shading (drawn first so traces sit on top).
+    used_states = []
+    for state, t0, t1 in _state_runs(samples):
+        color = _STATE_COLORS.get(state)
+        if not color:
+            continue
+        for ax in axes:
+            ax.axvspan(t0, t1, color=color, alpha=0.18, lw=0)
+        if state not in used_states:
+            used_states.append(state)
+
+    # Temp trace + setpoint.
+    ax_t.plot(times, temps, color="#d2691e", lw=1.6, label="temp_c")
+    if has_sp:
+        sp_t = [s.t  for s in samples if s.sp is not None]
+        sp_v = [s.sp for s in samples if s.sp is not None]
+        if sp_t:
+            ax_t.plot(sp_t, sp_v, color="#222", lw=1.0, ls="--",
+                      label="setpoint")
+
+    ax_t.set_ylabel("Temperature (°C)")
+    ax_t.grid(True, alpha=0.3)
+    ax_t.set_title(Path(csv_path).name)
+
+    # Build a legend that mixes the line traces with state-color patches.
+    handles = []
+    handles.append(plt.Line2D([0], [0], color="#d2691e", lw=1.6, label="temp"))
+    if has_sp:
+        handles.append(plt.Line2D([0], [0], color="#222", lw=1.0, ls="--",
+                                  label="setpoint"))
+    for st in used_states:
+        handles.append(mpatches.Patch(color=_STATE_COLORS[st], alpha=0.35,
+                                      label=st))
+    ax_t.legend(handles=handles, loc="lower right", fontsize=8, ncol=2)
+
+    # Duty subplot.
+    if ax_d is not None:
+        d_t = [s.t    for s in samples if s.duty is not None]
+        d_v = [s.duty for s in samples if s.duty is not None]
+        if d_t:
+            ax_d.fill_between(d_t, 0, d_v, color="#d2691e", alpha=0.5,
+                              step="post", lw=0)
+            ax_d.plot(d_t, d_v, color="#a0522d", lw=0.8, drawstyle="steps-post")
+        ax_d.set_ylim(0, 105)
+        ax_d.set_ylabel("Duty (%)")
+        ax_d.grid(True, alpha=0.3)
+
+    axes[-1].set_xlabel("Time (s)")
+    fig.tight_layout()
+
+    if save_path:
+        fig.savefig(save_path, dpi=120)
+        print(f"# saved plot: {save_path}")
+    if show:
+        plt.show()
+    plt.close(fig)
+    return True
+
+
 def main():
-    if len(sys.argv) < 2:
-        print(f"usage: {sys.argv[0]} <csv path>", file=sys.stderr)
-        sys.exit(2)
-    path = Path(sys.argv[1])
+    ap = argparse.ArgumentParser(description="Analyze a reflow / ramp_test CSV log.")
+    ap.add_argument("csv", help="path to CSV log file")
+    ap.add_argument("--save", metavar="PNG",
+                    help="save plot to PNG (still opens an interactive window "
+                         "unless --no-show is also given)")
+    ap.add_argument("--no-show", action="store_true",
+                    help="skip opening an interactive plot window "
+                         "(use with --save for headless rendering)")
+    ap.add_argument("--ascii", action="store_true",
+                    help="force ASCII-only output, skip matplotlib entirely")
+    args = ap.parse_args()
+
+    path = Path(args.csv)
     samples = load_csv(path)
     if not samples:
         print("# no samples loaded", file=sys.stderr)
@@ -150,9 +308,18 @@ def main():
                 print(f"#   t={t:5.1f}s  rate={r:+5.2f}C/s")
                 last_t = t
 
-    print()
-    print("# === temp curve (ASCII) ===")
-    print(ascii_graph(samples))
+    # Default: matplotlib plot. ASCII art is shown only when matplotlib is
+    # missing or when the user explicitly asked for --ascii. The fallback
+    # makes the script still useful over plain SSH or in a serial terminal.
+    plotted = False
+    if not args.ascii:
+        plotted = plot_run(samples, path,
+                           save_path=args.save,
+                           show=not args.no_show)
+    if not plotted:
+        print()
+        print("# === temp curve (ASCII) ===")
+        print(ascii_graph(samples))
 
 
 if __name__ == "__main__":

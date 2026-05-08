@@ -9,6 +9,7 @@ public:
     WebUI(ReflowController& ctrl, ThermocoupleManager& tc);
     void begin();
     void pushUpdate(); // call on a regular interval to broadcast telemetry
+    void cleanup();    // call periodically to evict dead WS clients
 
 private:
     AsyncWebServer _server{80};

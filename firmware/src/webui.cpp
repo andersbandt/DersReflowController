@@ -25,7 +25,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
   button{padding:.6rem 1.2rem;border:none;border-radius:6px;font-size:.9rem;cursor:pointer;font-weight:bold}
   .btn-start{background:var(--green);color:#000}
   .btn-stop{background:var(--red);color:#fff}
-  .btn-start:disabled,.btn-stop:disabled{opacity:.4;cursor:default}
+  .btn-save{background:#444;color:#eee}
+  .btn-start:disabled,.btn-stop:disabled,.btn-save:disabled{opacity:.4;cursor:default}
   canvas{width:100%;height:200px;background:var(--card);border-radius:8px;display:block}
   .sp{color:var(--muted);font-size:.8rem}
   .fault{color:var(--red)}
@@ -62,6 +63,8 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
 <div class="row">
   <button class="btn-start" id="btnStart" onclick="sendCmd('start')">Start</button>
   <button class="btn-stop"  id="btnStop"  onclick="sendCmd('abort')" disabled>Abort</button>
+  <button class="btn-save"  id="btnSave"  onclick="downloadCsv()" disabled>Save CSV</button>
+  <span class="sp" id="csvCount" style="align-self:center"></span>
 </div>
 <canvas id="chart"></canvas>
 <script>
@@ -70,12 +73,43 @@ const ctx    = canvas.getContext('2d');
 const MAX_PTS = 300;
 let t1Hist = [], spHist = [], running = false;
 
+// CSV capture: an unbounded log of every telemetry sample seen while the
+// controller is in an active state. Reset on each new run so one click of
+// "Save CSV" gets exactly the just-finished run, byte-compatible with the
+// serial CSV format (t_s,temp_c,state,sp,duty_pct,fault).
+let csvLog = [];
+let runStartLocal = 0;
+let prevRunning = false;
+
 function sendCmd(cmd) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({cmd}));
 }
 
 function fmt(n){ return isNaN(n) ? '--.-' : n.toFixed(1); }
 function fmtTime(s){ const m=Math.floor(s/60); return m+':'+String(s%60).padStart(2,'0'); }
+function pad2(n){ return String(n).padStart(2,'0'); }
+function tsForFile(){
+  const d = new Date();
+  return d.getFullYear() + '-' + pad2(d.getMonth()+1) + '-' + pad2(d.getDate())
+       + '_' + pad2(d.getHours()) + '-' + pad2(d.getMinutes()) + '-' + pad2(d.getSeconds());
+}
+function downloadCsv(){
+  if (csvLog.length === 0) return;
+  let s = 't_s,temp_c,state,sp,duty_pct,fault\n';
+  for (const r of csvLog) {
+    const fault = '0x' + r.fault.toString(16).toUpperCase().padStart(2,'0');
+    s += r.t.toFixed(1) + ',' + r.temp.toFixed(2) + ',' + r.state
+       + ',' + r.sp.toFixed(1) + ',' + r.duty + ',' + fault + '\n';
+  }
+  const blob = new Blob([s], {type:'text/csv'});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = 'reflow_' + tsForFile() + '.csv';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
 
 function drawChart() {
   const W = canvas.width = canvas.offsetWidth;
@@ -143,6 +177,29 @@ ws.onmessage = e => {
   document.getElementById('btnStart').disabled = running;
   document.getElementById('btnStop').disabled  = !running;
 
+  // CSV capture: reset the buffer on the IDLE/DONE/ERROR -> run transition.
+  // Match the serial CSV's filter (skip IDLE and DONE) so the file mirrors
+  // what `pio device monitor` would log over UART for the same run.
+  if (running && !prevRunning) {
+    csvLog = [];
+    runStartLocal = Date.now();
+  }
+  if (d.state !== 'IDLE' && d.state !== 'DONE') {
+    const t_s = (Date.now() - runStartLocal) / 1000;
+    csvLog.push({
+      t:     t_s,
+      temp:  d.t1,
+      state: d.state,
+      sp:    d.sp,
+      duty:  d.duty,
+      fault: d.fault
+    });
+  }
+  prevRunning = running;
+  document.getElementById('btnSave').disabled = csvLog.length === 0;
+  document.getElementById('csvCount').textContent =
+    csvLog.length ? csvLog.length + ' samples' : '';
+
   if (t1Hist.length >= MAX_PTS) { t1Hist.shift(); spHist.shift(); }
   t1Hist.push(d.t1); spHist.push(d.sp);
   drawChart();
@@ -173,12 +230,16 @@ void WebUI::begin() {
     });
 
     _server.begin();
-    Serial.println("[WEB] Server started on port 80");
+    Serial.println("# [WEB] Server started on port 80");
 }
 
 void WebUI::pushUpdate() {
     if (_ws.count() == 0) return;
     _ws.textAll(buildTelemetryJson());
+}
+
+void WebUI::cleanup() {
+    _ws.cleanupClients();
 }
 
 String WebUI::buildTelemetryJson() {
@@ -190,6 +251,8 @@ String WebUI::buildTelemetryJson() {
     doc["state"]    = stateName(_ctrl.state());
     doc["sp"]       = _ctrl.setpoint();
     doc["pid_out"]  = _ctrl.pidOutput();
+    doc["duty"]     = _ctrl.dutyPercent();        // 0..100, matches serial CSV
+    doc["fault"]    = _tc.faultCode();            // raw MAX31856 fault byte
     doc["elapsed"]  = (uint32_t)_ctrl.elapsedS();
     doc["ssr1"]     = _ctrl.ssrTop();
     doc["ssr2"]     = _ctrl.ssrBot();
@@ -207,7 +270,7 @@ String WebUI::buildStatusJson() {
 void WebUI::onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
                       AwsEventType type, void* arg, uint8_t* data, size_t len) {
     if (type == WS_EVT_CONNECT) {
-        Serial.printf("[WS] Client #%u connected\n", client->id());
+        Serial.printf("# [WS] Client #%u connected\n", client->id());
         client->text(buildTelemetryJson());
     } else if (type == WS_EVT_DATA) {
         auto* info = (AwsFrameInfo*)arg;
@@ -237,9 +300,9 @@ void WebUI::handleCommand(const char* json, size_t len) {
         p.preheatRateC_s    = PROFILE_PREHEAT_RATE_C_S;
         p.rampRateC_s       = PROFILE_RAMP_RATE_C_S;
         _ctrl.start(p);
-        Serial.println("[CMD] start");
+        Serial.println("# [CMD] start");
     } else if (strcmp(cmd, "abort") == 0) {
         _ctrl.abort();
-        Serial.println("[CMD] abort");
+        Serial.println("# [CMD] abort");
     }
 }
