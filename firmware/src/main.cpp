@@ -26,11 +26,16 @@ static bool                g_oledOk = false;
 static bool                g_webOk  = false;
 static char                g_ipStr[20] = "";
 
+// WiFi event handlers must outlive registration — retain at file scope.
+static WiFiEventHandler    g_wifiGotIpHandler;
+static WiFiEventHandler    g_wifiDisconnectedHandler;
+
 static const uint32_t TC_PERIOD_MS        = 1000;
 static const uint32_t DISPLAY_PERIOD_MS   = 250;
 static const uint32_t LOG_PERIOD_MS       = 1000;
 static const uint32_t WEB_PUSH_PERIOD_MS  = 500;   // 2 Hz telemetry
 static const uint32_t WEB_CLEAN_PERIOD_MS = 1000;
+static const uint32_t HEAP_LOG_PERIOD_MS  = 60000; // 1 min heap/frag diag
 static const uint32_t WIFI_CONNECT_TIMEOUT_MS = 10000;
 
 static ReflowProfile makeProfile() {
@@ -104,6 +109,22 @@ void setup() {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
     WiFi.hostname(WIFI_HOSTNAME);
+    WiFi.setAutoReconnect(true);
+
+    // Event handlers: log only. WiFi loss MUST NOT touch reflow state — the
+    // controller is authoritative; the web UI is a viewer with command rights.
+    g_wifiGotIpHandler = WiFi.onStationModeGotIP(
+        [](const WiFiEventStationModeGotIP& e) {
+            snprintf(g_ipStr, sizeof(g_ipStr), "%u.%u.%u.%u",
+                     e.ip[0], e.ip[1], e.ip[2], e.ip[3]);
+            Serial.printf("# wifi: got IP %s\n", g_ipStr);
+        });
+    g_wifiDisconnectedHandler = WiFi.onStationModeDisconnected(
+        [](const WiFiEventStationModeDisconnected& e) {
+            Serial.printf("# wifi: disconnected (reason=%d) — auto-reconnect armed\n",
+                          (int)e.reason);
+        });
+
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     Serial.printf("# wifi: connecting to \"%s\"", WIFI_SSID);
     uint32_t wifiStart = millis();
@@ -135,6 +156,7 @@ void loop() {
     static uint32_t lastLogMs   = 0;
     static uint32_t lastWebMs   = 0;
     static uint32_t lastCleanMs = 0;
+    static uint32_t lastHeapMs  = 0;
     static float    lastTempC   = 25.0f;         // ambient guess for first display tick
 
     uint32_t now = millis();
@@ -186,6 +208,15 @@ void loop() {
             lastCleanMs = now;
             g_web.cleanup();
         }
+    }
+
+    // --- Heap / fragmentation diag (1/min, always) ---
+    if (now - lastHeapMs >= HEAP_LOG_PERIOD_MS) {
+        lastHeapMs = now;
+        Serial.printf("# heap=%u frag=%u%% state=%s\n",
+                      ESP.getFreeHeap(),
+                      ESP.getHeapFragmentation(),
+                      stateName(g_reflow.state()));
     }
 
     // --- CSV log (only while a run is active) ---

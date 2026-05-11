@@ -75,14 +75,14 @@
 #define PROFILE_PREHEAT_END_TEMP    150.0f
 #define PROFILE_SOAK_TEMP           150.0f
 #define PROFILE_SOAK_DURATION_MS    90000UL
-#define PROFILE_RAMP_TO_PEAK_TEMP   250.0f
+#define PROFILE_RAMP_TO_PEAK_TEMP   250.0f   // SAC305 peak
 #define PROFILE_PEAK_DURATION_MS    10000UL
 #define PROFILE_COOL_SAFE_TEMP      50.0f
 #define PROFILE_PREHEAT_RATE_C_S    1.5f
 #define PROFILE_RAMP_RATE_C_S       2.5f
 
 // Safety
-#define TEMP_MAX_SAFE               300.0f
+#define TEMP_MAX_SAFE               285.0f
 #define TEMP_FAULT_VALUE           -273.0f
 
 // ============================================================
@@ -110,5 +110,6 @@
 // Fixed duty is the right starting point post-hardware-failure: it bounds
 // current draw, gives a clean dataset of open-loop response, and reveals
 // the steady-state temp the oven can hit without any control complexity.
-#define CONTROL_FIXED_DUTY_MODE  1
-#define FIXED_DUTY_PERCENT       50
+#define CONTROL_FIXED_DUTY_MODE  0
+#define FIXED_DUTY_PERCENT       50    // Only used when CONTROL_FIXED_DUTY_MODE=1.
+                                       // 50 = the characterized safe baseline.

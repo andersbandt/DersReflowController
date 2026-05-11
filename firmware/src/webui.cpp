@@ -3,6 +3,11 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 
+// Cap concurrent WebSocket clients. Each AsyncWebSocket client carries ~5 KB
+// of TCP/WS state on ESP8266; a stray browser tab left open elsewhere can
+// otherwise eat into the heap mid-reflow.
+static const uint8_t MAX_WS_CLIENTS = 2;
+
 // Minimal inline HTML — served from flash so no LittleFS upload needed.
 // For a richer UI, put index.html in data/ and upload with "Upload Filesystem".
 static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
@@ -48,7 +53,6 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
     <div class="ssrs">
       <span class="ssr" id="ssr1">TOP</span>
       <span class="ssr" id="ssr2">BOT</span>
-      <span class="ssr" id="ssr4">FAN</span>
     </div>
   </div>
   <div class="card">
@@ -71,7 +75,7 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
 const canvas = document.getElementById('chart');
 const ctx    = canvas.getContext('2d');
 const MAX_PTS = 300;
-let t1Hist = [], spHist = [], running = false;
+let t1Hist = [], spHist = [], tHist = [], running = false;
 
 // CSV capture: an unbounded log of every telemetry sample seen while the
 // controller is in an active state. Reset on each new run so one click of
@@ -123,20 +127,46 @@ function drawChart() {
 
   const allTemps = [...t1Hist, ...spHist].filter(v => v > -200);
   const minT = Math.max(0, Math.min(...allTemps) - 10);
-  const maxT = Math.min(300, Math.max(...allTemps) + 20);
+  const maxT = Math.ceil((Math.max(...allTemps) + 20) / 50) * 50;
   const pad = {t:10, b:20, l:35, r:10};
 
-  const xOf = i => pad.l + (i / (MAX_PTS - 1)) * (W - pad.l - pad.r);
+  const tNow   = tHist[N - 1];
+  const tFirst = tHist[0];
+  // Floor of 1s avoids div-by-zero on the very first frames.
+  const span   = Math.max(1000, tNow - tFirst);
+
+  const xOf = t => pad.l + ((t - tFirst) / span) * (W - pad.l - pad.r);
   const yOf = v => pad.t + (1 - (v - minT) / (maxT - minT)) * (H - pad.t - pad.b);
 
-  // Grid
-  ctx.strokeStyle = '#333'; ctx.lineWidth = 1;
-  for (let t = 0; t <= 300; t += 50) {
+  // Y grid (temperature)
+  ctx.lineWidth = 1;
+  for (let t = 0; t <= maxT; t += 50) {
     if (t < minT || t > maxT) continue;
     const y = yOf(t);
+    ctx.strokeStyle = '#333';
     ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(W - pad.r, y); ctx.stroke();
     ctx.fillStyle = '#666'; ctx.font = '10px monospace';
+    ctx.textAlign = 'left';
     ctx.fillText(t + '°', 2, y + 4);
+  }
+
+  // X grid (time-ago). Tick step scales with the visible span so labels
+  // stay legible from "first few seconds" to "full 6-min reflow".
+  const spanS = span / 1000;
+  let tickStep;
+  if      (spanS <  30) tickStep = 5;
+  else if (spanS < 120) tickStep = 15;
+  else if (spanS < 360) tickStep = 30;
+  else if (spanS < 900) tickStep = 60;
+  else                  tickStep = 120;
+  ctx.fillStyle = '#666'; ctx.font = '10px monospace';
+  ctx.textAlign = 'center';
+  for (let s = 0; s <= spanS; s += tickStep) {
+    const x = xOf(tNow - s * 1000);
+    if (x < pad.l - 1) break;
+    ctx.strokeStyle = '#333';
+    ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, H - pad.b); ctx.stroke();
+    ctx.fillText(s === 0 ? 'now' : '-' + s + 's', x, H - 6);
   }
 
   function plotLine(hist, color) {
@@ -145,7 +175,7 @@ function drawChart() {
     for (let i = 0; i < hist.length; i++) {
       const v = hist[i];
       if (v < -200) { first = true; continue; }
-      const x = xOf(MAX_PTS - hist.length + i);
+      const x = xOf(tHist[i]);
       const y = yOf(v);
       first ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
       first = false;
@@ -169,7 +199,7 @@ ws.onmessage = e => {
 
   document.getElementById('temp1').className = 'big ' + (d.t1_fault ? 'fault' : '');
 
-  ['ssr1','ssr2','ssr4'].forEach(id => {
+  ['ssr1','ssr2'].forEach(id => {
     document.getElementById(id).className = 'ssr' + (d[id] ? ' on' : '');
   });
 
@@ -200,8 +230,8 @@ ws.onmessage = e => {
   document.getElementById('csvCount').textContent =
     csvLog.length ? csvLog.length + ' samples' : '';
 
-  if (t1Hist.length >= MAX_PTS) { t1Hist.shift(); spHist.shift(); }
-  t1Hist.push(d.t1); spHist.push(d.sp);
+  if (t1Hist.length >= MAX_PTS) { t1Hist.shift(); spHist.shift(); tHist.shift(); }
+  t1Hist.push(d.t1); spHist.push(d.sp); tHist.push(Date.now());
   drawChart();
 };
 
@@ -226,7 +256,9 @@ void WebUI::begin() {
     });
 
     _server.on("/status", HTTP_GET, [this](AsyncWebServerRequest* req) {
-        req->send(200, "application/json", buildStatusJson());
+        char buf[256];
+        buildTelemetryJson(buf, sizeof(buf));
+        req->send(200, "application/json", buf);
     });
 
     _server.begin();
@@ -235,14 +267,16 @@ void WebUI::begin() {
 
 void WebUI::pushUpdate() {
     if (_ws.count() == 0) return;
-    _ws.textAll(buildTelemetryJson());
+    char buf[256];
+    size_t len = buildTelemetryJson(buf, sizeof(buf));
+    _ws.textAll(buf, len);
 }
 
 void WebUI::cleanup() {
     _ws.cleanupClients();
 }
 
-String WebUI::buildTelemetryJson() {
+size_t WebUI::buildTelemetryJson(char* buf, size_t bufLen) {
     auto tc1 = _tc.tc1();
 
     JsonDocument doc;
@@ -256,22 +290,25 @@ String WebUI::buildTelemetryJson() {
     doc["elapsed"]  = (uint32_t)_ctrl.elapsedS();
     doc["ssr1"]     = _ctrl.ssrTop();
     doc["ssr2"]     = _ctrl.ssrBot();
-    doc["ssr4"]     = _ctrl.ssrFan();
 
-    String out;
-    serializeJson(doc, out);
-    return out;
-}
-
-String WebUI::buildStatusJson() {
-    return buildTelemetryJson();
+    return serializeJson(doc, buf, bufLen);
 }
 
 void WebUI::onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
                       AwsEventType type, void* arg, uint8_t* data, size_t len) {
     if (type == WS_EVT_CONNECT) {
-        Serial.printf("# [WS] Client #%u connected\n", client->id());
-        client->text(buildTelemetryJson());
+        // _ws.count() already includes this client at WS_EVT_CONNECT time.
+        if (_ws.count() > MAX_WS_CLIENTS) {
+            Serial.printf("# [WS] Client #%u rejected (cap=%u)\n",
+                          client->id(), MAX_WS_CLIENTS);
+            client->close();
+            return;
+        }
+        Serial.printf("# [WS] Client #%u connected (now %u)\n",
+                      client->id(), _ws.count());
+        char buf[256];
+        size_t len = buildTelemetryJson(buf, sizeof(buf));
+        client->text(buf, len);
     } else if (type == WS_EVT_DATA) {
         auto* info = (AwsFrameInfo*)arg;
         if (info->final && info->index == 0 && info->len == len &&

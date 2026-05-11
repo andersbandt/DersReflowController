@@ -20,6 +20,9 @@ private:
     void onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client,
                    AwsEventType type, void* arg, uint8_t* data, size_t len);
     void handleCommand(const char* json, size_t len);
-    String buildTelemetryJson();
-    String buildStatusJson();
+    // Serializes the current telemetry into `buf` (must be >= 256 bytes for
+    // current schema). Returns bytes written (excluding NUL). Stack-buffer
+    // form avoids the String alloc/free churn that fragments ESP8266 heap
+    // under sustained 2 Hz WS pushes.
+    size_t buildTelemetryJson(char* buf, size_t bufLen);
 };
