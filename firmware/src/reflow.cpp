@@ -16,22 +16,6 @@ const char* stateName(ReflowState s) {
     }
 }
 
-// Stepped-setpoint helper. Returns the next sub-SP between curSP and target.
-// Step shrinks as we approach: 5 -> 3 -> 2 -> 1 C, then snap to target.
-static double advanceStep(double curSP, double target) {
-    double remaining = target - curSP;
-    if (remaining <= 1.0) return target;
-    if (remaining <= 3.0) return curSP + 1.0;
-    if (remaining <= 5.0) return curSP + 2.0;
-    if (remaining <= 8.0) return curSP + 3.0;
-    return curSP + 5.0;
-}
-
-// PID has caught up when |actual - SP| <= this. Then the next step opens.
-// Tighter -> more deliberate climb (longer ramp); looser -> faster but
-// more chance of overshooting each sub-target.
-static const double STEP_ADVANCE_TOL_C = 1.0;
-
 ReflowController::ReflowController(int ssrTop, int ssrBot, int ssrFan)
     : _pinTop(ssrTop), _pinBot(ssrBot), _pinFan(ssrFan)
     , _pid(&_input, &_output, &_setpoint, PID_KP, PID_KI, PID_KD, DIRECT)
@@ -70,13 +54,12 @@ void ReflowController::start(const ReflowProfile& profile) {
         _state != ReflowState::ERROR) return;
 
     _profile          = profile;
-    _setpoint         = 0.0;     // sentinel: first PREHEAT tick will spin up via advanceStep
+    _setpoint         = profile.preheatEndTemp;
     _output           = 0.0;
-    _lastStepCheckMs  = 0;
     _pid.SetMode(AUTOMATIC);
     _runStartMs       = millis();
     setState(ReflowState::PREHEAT, _runStartMs);
-    Serial.println("# [REFLOW] starting (stepped-SP control)");
+    Serial.println("# [REFLOW] starting (direct-SP PID)");
 }
 
 void ReflowController::abort() {
@@ -112,12 +95,8 @@ void ReflowController::update(float currentTempC, uint32_t nowMs) {
 
     switch (_state) {
         case ReflowState::PREHEAT:
-            maybeAdvanceStep(currentTempC, _profile.preheatEndTemp, nowMs);
-            // Exit when the sub-SP has reached the stage target AND oven has
-            // caught up to it. Both conditions matter: SP-only would leave
-            // PEAK transitions early; temp-only would skip the final settle.
-            if (_setpoint >= (double)_profile.preheatEndTemp - 0.001 &&
-                currentTempC >= _profile.preheatEndTemp - 1.0f) {
+            _setpoint = _profile.preheatEndTemp;
+            if (currentTempC >= _profile.preheatEndTemp - 1.0f) {
                 _setpoint = _profile.soakTemp;
                 setState(ReflowState::SOAK, nowMs);
             }
@@ -126,17 +105,14 @@ void ReflowController::update(float currentTempC, uint32_t nowMs) {
         case ReflowState::SOAK:
             _setpoint = _profile.soakTemp;
             if (stageElapsed >= _profile.soakDurationMs) {
-                // Re-anchor sub-SP at soak temp; will step up toward peakTemp.
-                _setpoint = _profile.soakTemp;
+                _setpoint = _profile.peakTemp;
                 setState(ReflowState::RAMP_TO_PEAK, nowMs);
             }
             break;
 
         case ReflowState::RAMP_TO_PEAK:
-            maybeAdvanceStep(currentTempC, _profile.peakTemp, nowMs);
-            if (_setpoint >= (double)_profile.peakTemp - 0.001 &&
-                currentTempC >= _profile.peakTemp - 1.0f) {
-                _setpoint = _profile.peakTemp;
+            _setpoint = _profile.peakTemp;
+            if (currentTempC >= _profile.peakTemp - 1.0f) {
                 setState(ReflowState::PEAK, nowMs);
             }
             break;
@@ -169,33 +145,26 @@ void ReflowController::update(float currentTempC, uint32_t nowMs) {
 
     if (CONTROL_FIXED_DUTY_MODE) {
         // Open-loop fixed duty: ignore PID, force ms-on per window directly.
-        // Sub-setpoint still advances (above) for log/display visibility, but
-        // it does not influence heater drive.
         _output = ((double)PID_RELAY_PERIOD_MS * FIXED_DUTY_PERCENT) / 100.0;
     } else {
-        _pid.Compute();
+        // Two-region control: bang-bang full-on outside the gate, PID inside.
+        double err = _setpoint - currentTempC;
+        if (err > PID_BB_GATE_C) {
+            _output = (double)PID_RELAY_PERIOD_MS;          // 100% duty
+            if (_pid.GetMode() != MANUAL) _pid.SetMode(MANUAL);
+        } else {
+            if (_pid.GetMode() == MANUAL) {
+                // Seed iTerm at half the duty cap before re-engaging PID.
+                // SetMode(AUTOMATIC) snapshots *_output into iTerm; without
+                // this preload it would snapshot the 100% bang-bang value
+                // and PID would stay clamped at the cap through overshoot.
+                _output = (double)PID_RELAY_PERIOD_MS * PID_MAX_DUTY_PERCENT / 200.0;
+                _pid.SetMode(AUTOMATIC);
+            }
+            _pid.Compute();
+        }
     }
     applyRelayOutput(nowMs);
-}
-
-void ReflowController::maybeAdvanceStep(float currentTempC, double stageTarget,
-                                       uint32_t nowMs) {
-    // Throttle decisions to PID sample cadence so we don't race up the ladder
-    // at loop rate (which would let SP outrun the actual oven response).
-    if (nowMs - _lastStepCheckMs < (uint32_t)PID_SAMPLE_MS) return;
-    _lastStepCheckMs = nowMs;
-
-    if (_setpoint >= stageTarget) return;
-
-    // Advance only when the oven has caught up to the current sub-SP.
-    // (At cold-start the sentinel _setpoint = 0 also passes this trivially,
-    // so the SP spins up at 5 C/s until it reaches actual + tol.)
-    if ((double)currentTempC + STEP_ADVANCE_TOL_C < _setpoint) return;
-
-    double prevSP = _setpoint;
-    _setpoint = advanceStep(_setpoint, stageTarget);
-    Serial.printf("# [REFLOW] step %.1f -> %.1f (target %.1f, T=%.1f)\n",
-                  prevSP, _setpoint, stageTarget, currentTempC);
 }
 
 void ReflowController::setState(ReflowState s, uint32_t nowMs) {

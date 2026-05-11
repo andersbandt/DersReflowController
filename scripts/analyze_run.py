@@ -86,22 +86,110 @@ def time_to_threshold(samples, target):
     return None, None
 
 
-def find_asymptote(samples, rates, low_rate=0.15, hold_s=10.0):
-    """First time the windowed rate stays below `low_rate` for `hold_s` seconds.
-    Returns (t, T) at the moment the stall *began*, or (None, None)."""
+def find_asymptote(samples, rates, low_rate=0.15, hold_s=10.0,
+                   min_duty=35, min_sp_gap=5.0):
+    """Hardware-stall detector: rate stays low while duty is HIGH and temp
+    is well below SP. That combination is "heaters commanded on but nothing
+    happening" — open element, blown fuse, AC connection.
+    Filters out normal plateaus (SOAK/PEAK with low duty by design)."""
     if not rates:
         return None, None
+    # Index samples by time so we can look up duty/sp at each rate point.
+    by_t = sorted(samples, key=lambda s: s.t)
+    def _sample_near(t):
+        for s in by_t:
+            if s.t >= t:
+                return s
+        return None
     streak_start = None
     for t, r in rates:
-        if r < low_rate:
+        if r >= low_rate:
+            streak_start = None
+            continue
+        s = _sample_near(t)
+        if s is None:
+            continue
+        duty_ok   = s.duty is not None and s.duty >= min_duty
+        sp_gap_ok = s.sp is not None and s.temp < s.sp - min_sp_gap
+        if duty_ok and sp_gap_ok:
             if streak_start is None:
                 streak_start = t
             elif t - streak_start >= hold_s:
-                T = next((s[1] for s in samples if s[0] >= streak_start), None)
+                T = next((sm.temp for sm in by_t if sm.t >= streak_start), None)
                 return streak_start, T
         else:
             streak_start = None
     return None, None
+
+
+# ---------------------------------------------------------------------------
+# Per-stage grading (PID-specific)
+# ---------------------------------------------------------------------------
+
+def per_stage_stats(samples):
+    """Walk the sample stream and produce a list of stage summaries in
+    chronological order. Each entry captures the bounds, temp range,
+    duty stats, and tracking-error stats (vs the stage SP)."""
+    stages = []
+    cur = None
+    for s in samples:
+        if cur is None or s.state != cur['state']:
+            if cur is not None:
+                stages.append(cur)
+            cur = {
+                'state':  s.state,
+                't0':     s.t,    't1':     s.t,
+                'T0':     s.temp, 'T1':     s.temp,
+                'T_max':  s.temp, 'T_min':  s.temp,
+                'sp_last': s.sp,
+                'duty_max': s.duty if s.duty is not None else 0,
+                'duty_sum': 0, 'duty_n': 0,
+                'track_max': None,   # max (T - SP) — overshoot
+                'track_min': None,   # min (T - SP) — undershoot
+                'samples_n': 0,
+            }
+        cur['t1']      = s.t
+        cur['T1']      = s.temp
+        cur['T_max']   = max(cur['T_max'], s.temp)
+        cur['T_min']   = min(cur['T_min'], s.temp)
+        cur['sp_last'] = s.sp
+        cur['samples_n'] += 1
+        if s.duty is not None:
+            cur['duty_max']  = max(cur['duty_max'], s.duty)
+            cur['duty_sum'] += s.duty
+            cur['duty_n']   += 1
+        if s.sp is not None:
+            err = s.temp - s.sp
+            cur['track_max'] = err if cur['track_max'] is None else max(cur['track_max'], err)
+            cur['track_min'] = err if cur['track_min'] is None else min(cur['track_min'], err)
+    if cur is not None:
+        stages.append(cur)
+    return stages
+
+
+def print_stage_table(stages, cap_duty):
+    """Compact one-row-per-stage report. Climb stages get a duty-utilization
+    flag; flat-SP stages get a tracking-error flag."""
+    print()
+    print("# === per-stage summary ===")
+    hdr = ("stage", "t0", "dur", "T_in", "T_out", "T_max",
+           "rate", "duty_avg", "duty_max", "OS", "US")
+    print("# {:<6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>8} {:>8} {:>6} {:>6}".format(*hdr))
+    for s in stages:
+        dur = s['t1'] - s['t0']
+        rate = (s['T1'] - s['T0']) / dur if dur > 0 else 0.0
+        duty_avg = s['duty_sum'] / s['duty_n'] if s['duty_n'] else 0.0
+        # Overshoot (above SP) / undershoot (below SP); only meaningful for
+        # flat-SP stages but harmless to print for all.
+        os_str = f"{s['track_max']:+5.1f}" if s['track_max'] is not None else "    --"
+        us_str = f"{s['track_min']:+5.1f}" if s['track_min'] is not None else "    --"
+        print("# {:<6} {:>6.1f} {:>6.1f} {:>6.1f} {:>6.1f} {:>6.1f} {:>+6.2f} "
+              "{:>8.1f} {:>8d} {:>6} {:>6}".format(
+                  s['state'], s['t0'], dur, s['T0'], s['T1'], s['T_max'],
+                  rate, duty_avg, int(s['duty_max']), os_str, us_str))
+    print(f"# (cap = {cap_duty}% duty; OS = max temp − SP; US = min temp − SP)")
+
+
 
 
 def ascii_graph(samples, width=70, height=18):
@@ -141,6 +229,39 @@ _STATE_COLORS = {
     "HEAT":         "#cd853f",  # ramp_test heat phase
     "ABRT":         "#cd0000",
 }
+
+
+# SAC305 reference profile — matches firmware config.h PROFILE_* defaults.
+# Plotted as an overlay so the actual oven trace can be visually graded
+# against the spec ramp rates (the firmware's own SP trace is just the
+# stage target, so it draws as a step — useful but not a profile).
+SAC305_PREHEAT_END_C  = 150.0
+SAC305_SOAK_S         = 90.0
+SAC305_PEAK_C         = 250.0
+SAC305_PEAK_S         = 10.0
+SAC305_PREHEAT_RATE   = 1.5   # °C/s
+SAC305_RAMP_RATE      = 2.5   # °C/s
+
+
+def reference_profile(t0, T0):
+    """Build the SAC305 reference (t, T) trace anchored at (t0, T0).
+    Returns parallel time + temp lists covering preheat → soak → ramp → peak.
+    No cool segment — passive cool isn't part of the spec."""
+    ts, Ts = [t0], [T0]
+    # Preheat ramp; clamp dT so a warm-oven restart doesn't draw backwards.
+    dT = max(0.0, SAC305_PREHEAT_END_C - T0)
+    t = t0 + dT / SAC305_PREHEAT_RATE
+    ts.append(t); Ts.append(SAC305_PREHEAT_END_C)
+    # Soak (flat)
+    t += SAC305_SOAK_S
+    ts.append(t); Ts.append(SAC305_PREHEAT_END_C)
+    # Ramp to peak
+    t += (SAC305_PEAK_C - SAC305_PREHEAT_END_C) / SAC305_RAMP_RATE
+    ts.append(t); Ts.append(SAC305_PEAK_C)
+    # Peak (flat)
+    t += SAC305_PEAK_S
+    ts.append(t); Ts.append(SAC305_PEAK_C)
+    return ts, Ts
 
 
 def _state_runs(samples):
@@ -209,6 +330,12 @@ def plot_run(samples, csv_path, save_path=None, show=True):
             ax_t.plot(sp_t, sp_v, color="#222", lw=1.0, ls="--",
                       label="setpoint")
 
+    # SAC305 reference profile (sloped ramps at spec rates). Anchored at the
+    # run's first sample so the comparison is fair regardless of starting T.
+    ref_t, ref_T = reference_profile(times[0], temps[0])
+    ax_t.plot(ref_t, ref_T, color="#0a7", lw=1.3, ls=":",
+              label="SAC305 spec")
+
     ax_t.set_ylabel("Temperature (°C)")
     ax_t.grid(True, alpha=0.3)
     ax_t.set_title(Path(csv_path).name)
@@ -219,6 +346,9 @@ def plot_run(samples, csv_path, save_path=None, show=True):
     if has_sp:
         handles.append(plt.Line2D([0], [0], color="#222", lw=1.0, ls="--",
                                   label="setpoint"))
+    handles.append(plt.Line2D([0], [0], color="#0a7", lw=1.3, ls=":",
+                              label=f"SAC305 spec "
+                                    f"({SAC305_PREHEAT_RATE}/{SAC305_RAMP_RATE} °C/s)"))
     for st in used_states:
         handles.append(mpatches.Patch(color=_STATE_COLORS[st], alpha=0.35,
                                       label=st))
@@ -259,6 +389,10 @@ def main():
                          "(use with --save for headless rendering)")
     ap.add_argument("--ascii", action="store_true",
                     help="force ASCII-only output, skip matplotlib entirely")
+    ap.add_argument("--cap-duty", type=int, default=50,
+                    help="PID output duty cap, percent (default 50, matches "
+                         "PID_MAX_DUTY_PERCENT). Used to grade climb-stage "
+                         "saturation.")
     args = ap.parse_args()
 
     path = Path(args.csv)
@@ -294,10 +428,14 @@ def main():
     stall_t, stall_T = find_asymptote(samples, rates, low_rate=0.15, hold_s=10.0)
     if stall_t is not None:
         print()
-        print(f"# *** ASYMPTOTE: rate fell below 0.15C/s and held for >=10s "
-              f"starting at t={stall_t:.1f}s (T~{stall_T:.1f}C)")
-        print(f"# *** heaters commanded ON throughout, so this is HARDWARE: "
-              f"open element / blown fuse / loose AC connection.")
+        print(f"# *** STALL: rate <0.15C/s for >=10s while duty>=35% and "
+              f"T<SP-5C, starting at t={stall_t:.1f}s (T~{stall_T:.1f}C)")
+        print(f"# *** Heaters were commanded hard but oven wasn't responding "
+              f"— HARDWARE: open element / blown fuse / loose AC connection.")
+
+    # Per-stage grading.
+    stages = per_stage_stats(samples)
+    print_stage_table(stages, cap_duty=args.cap_duty)
 
     if rates:
         print()

@@ -4,14 +4,13 @@
 
 // Reflow controller — slow-PWM PID on AC zero-crossing SSRs.
 //
-// CONTROL STRATEGY: stepped setpoint ("moving target").
-// In the climbing phases (PREHEAT, RAMP_TO_PEAK) the PID setpoint isn't
-// jumped straight to the stage end-temp. Instead it advances in sub-steps
-// (5 -> 3 -> 2 -> 1 C, smaller as the stage target approaches) every time
-// the actual oven temp catches the current sub-setpoint within a tolerance.
-// This biases the PID for an aggressive climb when far from target and a
-// soft, low-overshoot landing near it. Step advance and PID compute both
-// run at PID_SAMPLE_MS cadence; output edges run at loop rate.
+// CONTROL STRATEGY: direct stage-target setpoint, two-region drive.
+// In each climbing stage the PID setpoint is the stage end-temp from the
+// first tick. When (SP - T) exceeds PID_BB_GATE_C the loop is bang-bang
+// at 100% duty (PID frozen in MANUAL). Once temp is within the gate, PID
+// re-engages (iTerm pre-seeded to half the duty cap) and modulates down
+// to a soft landing. PID_MAX_DUTY_PERCENT only bounds the in-gate region;
+// bang-bang ignores it.
 //
 // SLOW PWM: PID output is in milliseconds-on-per-window with a window of
 // PID_RELAY_PERIOD_MS (default 2000 ms). Both heater SSRs are driven in
@@ -67,7 +66,7 @@ private:
     ReflowState   _state = ReflowState::IDLE;
     ReflowProfile _profile{};
 
-    double _setpoint = 0.0;        // current sub-setpoint (advances in steps)
+    double _setpoint = 0.0;        // current stage target (°C)
     double _input    = 0.0;
     double _output   = 0.0;        // PID output: 0..PID_RELAY_PERIOD_MS = ms-on per window
     PID    _pid;
@@ -75,7 +74,6 @@ private:
     uint32_t _stageStartMs    = 0;
     uint32_t _runStartMs      = 0;
     uint32_t _relayWindowMs   = 0;
-    uint32_t _lastStepCheckMs = 0;
 
     bool _ssrTopOn = false;
     bool _ssrBotOn = false;
@@ -83,5 +81,4 @@ private:
     void setState(ReflowState s, uint32_t nowMs);
     void applyRelayOutput(uint32_t nowMs);
     void allSSROff();
-    void maybeAdvanceStep(float currentTempC, double stageTarget, uint32_t nowMs);
 };

@@ -88,7 +88,7 @@
 // ============================================================
 // PID
 // ============================================================
-#define PID_KP              4.0
+#define PID_KP              20.0   // sized so error~50C saturates the duty cap
 #define PID_KI              0.05
 #define PID_KD              3.0
 #define PID_RELAY_PERIOD_MS 2000
@@ -98,6 +98,13 @@
 // CONTROL_FIXED_DUTY_MODE = 0 (closed-loop PID). Bounds continuous current
 // draw even if the integrator winds up.
 #define PID_MAX_DUTY_PERCENT 50
+
+// Bang-bang gate: when (SP - T) exceeds this, force 100% duty and freeze
+// the PID. Inside the gate the PID re-engages (and seeds iTerm at half the
+// duty cap) for a soft landing. Two-region control gives a fast climb on
+// the bulk of the ramp without the overshoot you'd get from raising
+// PID_MAX_DUTY_PERCENT to 100 with the current Kd.
+#define PID_BB_GATE_C        25.0
 
 // Control mode:
 //   1 = FIXED DUTY  — open-loop bake; heaters run at FIXED_DUTY_PERCENT in
