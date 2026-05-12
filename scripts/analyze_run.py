@@ -242,6 +242,13 @@ SAC305_PEAK_S         = 10.0
 SAC305_PREHEAT_RATE   = 1.5   # °C/s
 SAC305_RAMP_RATE      = 2.5   # °C/s
 
+# Passive-cool reference. Typical observed downslope is roughly -2..-4 °C/s;
+# -3 is drawn as a straight-line reference through the COOL region so the run's
+# actual cooldown is easy to eyeball against it. Stops at the cool-safe temp
+# (matches firmware PROFILE_COOL_SAFE_TEMP).
+COOL_REF_RATE         = -3.0  # °C/s
+COOL_REF_TARGET_C     = 50.0  # °C — don't extend the reference below this
+
 
 def reference_profile(t0, T0):
     """Build the SAC305 reference (t, T) trace anchored at (t0, T0).
@@ -336,6 +343,22 @@ def plot_run(samples, csv_path, save_path=None, show=True):
     ax_t.plot(ref_t, ref_T, color="#0a7", lw=1.3, ls=":",
               label="SAC305 spec")
 
+    # Cool-rate reference line: a straight -3 °C/s slope anchored at the start
+    # of the COOL region (the captured trace's downslope often looks vertical
+    # at run-length time scales, so this gives it something to read against).
+    cool_run = next(((t0, t1) for st, t0, t1 in _state_runs(samples)
+                     if st == "COOL"), None)
+    if cool_run is not None:
+        ct0, _ = cool_run
+        cT0 = next((s.temp for s in samples if s.t >= ct0), temps[0])
+        # Run until the reference would hit the cool-safe temp, but never draw
+        # past the end of the captured data.
+        t_to_safe = ct0 + max(0.0, cT0 - COOL_REF_TARGET_C) / abs(COOL_REF_RATE)
+        ct_end = min(t_to_safe, times[-1])
+        ax_t.plot([ct0, ct_end],
+                  [cT0, cT0 + COOL_REF_RATE * (ct_end - ct0)],
+                  color="#1565c0", lw=1.3, ls="-.", label="cool ref")
+
     ax_t.set_ylabel("Temperature (°C)")
     ax_t.grid(True, alpha=0.3)
     ax_t.set_title(Path(csv_path).name)
@@ -349,6 +372,9 @@ def plot_run(samples, csv_path, save_path=None, show=True):
     handles.append(plt.Line2D([0], [0], color="#0a7", lw=1.3, ls=":",
                               label=f"SAC305 spec "
                                     f"({SAC305_PREHEAT_RATE}/{SAC305_RAMP_RATE} °C/s)"))
+    if cool_run is not None:
+        handles.append(plt.Line2D([0], [0], color="#1565c0", lw=1.3, ls="-.",
+                                  label=f"cool ref ({COOL_REF_RATE:g} °C/s)"))
     for st in used_states:
         handles.append(mpatches.Patch(color=_STATE_COLORS[st], alpha=0.35,
                                       label=st))

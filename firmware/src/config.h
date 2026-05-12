@@ -90,7 +90,14 @@
 // ============================================================
 #define PID_KP              20.0   // sized so error~50C saturates the duty cap
 #define PID_KI              0.05
-#define PID_KD              3.0
+#define PID_KD              60.0   // derivative braking on the approach. With a
+                                   // 1 s sample dInput ~= rate-of-rise (C/s), so
+                                   // the D-term sheds ~Kd ms-on per C/s of climb
+                                   // (60 ms-on = 3% duty per C/s) -> at ~1.5-3 C/s
+                                   // near the first setpoint that's a 5-15% duty
+                                   // cut going in. This is the lever against the
+                                   // overshoot-to-~170C. (Old 3.0 was a no-op:
+                                   // ~4 ms-on at climb speed.)
 #define PID_RELAY_PERIOD_MS 2000
 #define PID_SAMPLE_MS       1000
 
@@ -99,12 +106,21 @@
 // draw even if the integrator winds up.
 #define PID_MAX_DUTY_PERCENT 50
 
+// iTerm preload (percent of window) applied when the PID re-engages at the edge
+// of the bang-bang gate. SetMode(AUTOMATIC) snapshots *_output into the PID's
+// integral term, so reflow.cpp sets _output to this first; otherwise it would
+// snapshot the 100% bang-bang value and the loop would stay clamped at the duty
+// cap straight through the overshoot. Sized near the oven's hold duty at the
+// first setpoint so the loop arrives roughly balanced instead of still pushing
+// 25%+ as it crosses the target.
+#define PID_ITERM_SEED_PERCENT 12
+
 // Bang-bang gate: when (SP - T) exceeds this, force 100% duty and freeze
-// the PID. Inside the gate the PID re-engages (and seeds iTerm at half the
-// duty cap) for a soft landing. Two-region control gives a fast climb on
-// the bulk of the ramp without the overshoot you'd get from raising
-// PID_MAX_DUTY_PERCENT to 100 with the current Kd.
-#define PID_BB_GATE_C        25.0
+// the PID. Inside the gate the PID re-engages (iTerm preloaded to
+// PID_ITERM_SEED_PERCENT) and modulates down for a soft landing. A wider gate
+// gives the PID more runway to taper and lets the D-term braking bite before
+// the setpoint; 35 C trades a little climb time for much less overshoot.
+#define PID_BB_GATE_C        35.0
 
 // Control mode:
 //   1 = FIXED DUTY  — open-loop bake; heaters run at FIXED_DUTY_PERCENT in

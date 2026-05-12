@@ -154,11 +154,12 @@ void ReflowController::update(float currentTempC, uint32_t nowMs) {
             if (_pid.GetMode() != MANUAL) _pid.SetMode(MANUAL);
         } else {
             if (_pid.GetMode() == MANUAL) {
-                // Seed iTerm at half the duty cap before re-engaging PID.
-                // SetMode(AUTOMATIC) snapshots *_output into iTerm; without
-                // this preload it would snapshot the 100% bang-bang value
-                // and PID would stay clamped at the cap through overshoot.
-                _output = (double)PID_RELAY_PERIOD_MS * PID_MAX_DUTY_PERCENT / 200.0;
+                // Preload iTerm to ~the hold duty (PID_ITERM_SEED_PERCENT)
+                // before re-engaging PID. SetMode(AUTOMATIC) snapshots
+                // *_output into iTerm; without this it would snapshot the
+                // 100% bang-bang value and the loop would stay clamped at the
+                // duty cap straight through the overshoot.
+                _output = (double)PID_RELAY_PERIOD_MS * PID_ITERM_SEED_PERCENT / 100.0;
                 _pid.SetMode(AUTOMATIC);
             }
             _pid.Compute();
