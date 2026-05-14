@@ -25,6 +25,7 @@ enum class ReflowState : uint8_t {
     PEAK,
     COOL,
     DONE,
+    HOLD,        // park at a web-entered setpoint indefinitely (no profile, no DONE)
     ERROR,
 };
 
@@ -46,6 +47,7 @@ public:
     explicit ReflowController(int ssrTop, int ssrBot, int ssrFan);
     void begin();
     void start(const ReflowProfile& profile);
+    void hold(float setpointC);   // closed-loop park at setpointC until abort()
     void abort();
 
     // Call every loop iteration with current average temperature and delta-time.

@@ -61,6 +61,7 @@ static const char* footerFor(ReflowState s) {
         case ReflowState::SOAK:
         case ReflowState::RAMP_TO_PEAK:
         case ReflowState::PEAK:    return "SW2: ABORT";
+        case ReflowState::HOLD:    return "HOLD - SW2 abort";
         case ReflowState::COOL:    return "cooling...";
         case ReflowState::DONE:    return "DONE — reset";
         case ReflowState::ERROR:   return "ERROR — reset";

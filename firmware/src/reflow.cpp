@@ -11,6 +11,7 @@ const char* stateName(ReflowState s) {
         case ReflowState::PEAK:         return "PEAK";
         case ReflowState::COOL:         return "COOL";
         case ReflowState::DONE:         return "DONE";
+        case ReflowState::HOLD:         return "HOLD";
         case ReflowState::ERROR:        return "ERROR";
         default:                        return "?";
     }
@@ -60,6 +61,18 @@ void ReflowController::start(const ReflowProfile& profile) {
     _runStartMs       = millis();
     setState(ReflowState::PREHEAT, _runStartMs);
     Serial.println("# [REFLOW] starting (direct-SP PID)");
+}
+
+void ReflowController::hold(float setpointC) {
+    if (_state != ReflowState::IDLE && _state != ReflowState::DONE &&
+        _state != ReflowState::ERROR) return;
+
+    _setpoint   = setpointC;
+    _output     = 0.0;
+    _pid.SetMode(AUTOMATIC);
+    _runStartMs = millis();
+    setState(ReflowState::HOLD, _runStartMs);
+    Serial.printf("# [REFLOW] holding @ %.1fC\n", setpointC);
 }
 
 void ReflowController::abort() {
@@ -134,6 +147,11 @@ void ReflowController::update(float currentTempC, uint32_t nowMs) {
                 setState(ReflowState::DONE, nowMs);
             }
             return;       // skip PID compute / relay output below
+
+        case ReflowState::HOLD:
+            // _setpoint was fixed by hold(); never self-transitions. Falls
+            // through to the same two-region drive as the climbing stages.
+            break;
 
         case ReflowState::ERROR:
             allSSROff();

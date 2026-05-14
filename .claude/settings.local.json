@@ -4,7 +4,9 @@
       "Bash(python3 *)",
       "Read(//mnt/c/Users/ander/OneDrive/Code/Arduino/ESP8266_scripts/**)",
       "Read(//mnt/c/Users/ander/OneDrive/Code/KiCAd/Projects/**)",
-      "Read(//mnt/c/Users/ander/OneDrive/Code/**)"
+      "Read(//mnt/c/Users/ander/OneDrive/Code/**)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:raw.githubusercontent.com)"
     ]
   }
 }

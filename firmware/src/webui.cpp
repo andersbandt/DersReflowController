@@ -31,7 +31,9 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
   .btn-start{background:var(--green);color:#000}
   .btn-stop{background:var(--red);color:#fff}
   .btn-save{background:#444;color:#eee}
-  .btn-start:disabled,.btn-stop:disabled,.btn-save:disabled{opacity:.4;cursor:default}
+  .btn-hold{background:var(--accent);color:#000}
+  .btn-start:disabled,.btn-stop:disabled,.btn-save:disabled,.btn-hold:disabled{opacity:.4;cursor:default}
+  input.holdsp{width:5rem;padding:.55rem;border:none;border-radius:6px;background:#333;color:#eee;font-size:.9rem}
   canvas{width:100%;height:200px;background:var(--card);border-radius:8px;display:block}
   .sp{color:var(--muted);font-size:.8rem}
   .fault{color:var(--red)}
@@ -70,6 +72,11 @@ static const char INDEX_HTML[] PROGMEM = R"rawhtml(<!DOCTYPE html>
   <button class="btn-save"  id="btnSave"  onclick="downloadCsv()" disabled>Save CSV</button>
   <span class="sp" id="csvCount" style="align-self:center"></span>
 </div>
+<div class="row">
+  <input class="holdsp" type="number" id="holdSp" min="30" max="285" step="1" value="100">
+  <span class="sp" style="align-self:center">°C</span>
+  <button class="btn-hold" id="btnHold" onclick="sendHold()">Hold &amp; GO</button>
+</div>
 <canvas id="chart"></canvas>
 <script>
 const canvas = document.getElementById('chart');
@@ -87,6 +94,11 @@ let prevRunning = false;
 
 function sendCmd(cmd) {
   if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({cmd}));
+}
+function sendHold() {
+  const sp = +document.getElementById('holdSp').value;
+  if (!isFinite(sp)) return;
+  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({cmd:'hold', sp}));
 }
 
 function fmt(n){ return isNaN(n) ? '--.-' : n.toFixed(1); }
@@ -205,6 +217,7 @@ ws.onmessage = e => {
 
   running = d.state !== 'IDLE' && d.state !== 'DONE' && d.state !== 'ERROR';
   document.getElementById('btnStart').disabled = running;
+  document.getElementById('btnHold').disabled  = running;
   document.getElementById('btnStop').disabled  = !running;
 
   // CSV capture: reset the buffer on the IDLE/DONE/ERROR -> run transition.
@@ -338,6 +351,15 @@ void WebUI::handleCommand(const char* json, size_t len) {
         p.rampRateC_s       = PROFILE_RAMP_RATE_C_S;
         _ctrl.start(p);
         Serial.println("# [CMD] start");
+    } else if (strcmp(cmd, "hold") == 0) {
+        float sp = doc["sp"] | 0.0f;
+        if (sp >= 30.0f && sp <= TEMP_MAX_SAFE) {
+            _ctrl.hold(sp);
+            Serial.printf("# [CMD] hold %.1fC\n", sp);
+        } else {
+            Serial.printf("# [CMD] hold rejected: %.1fC out of [30, %.0f]\n",
+                          sp, TEMP_MAX_SAFE);
+        }
     } else if (strcmp(cmd, "abort") == 0) {
         _ctrl.abort();
         Serial.println("# [CMD] abort");
